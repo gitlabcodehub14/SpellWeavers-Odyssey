@@ -32,7 +32,9 @@ jobs:
 
       - name: Setup Android SDK
         uses: android-actions/setup-android@v3
-
+        with:
+         packages: '' 
+    
       - name: Install Android SDK build tools & platform
         run: |
           sdkmanager ""
