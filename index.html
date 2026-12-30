@@ -1,0 +1,1305 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no, viewport-fit=cover">
+  <meta name="pillowfort:mobile-ready" content="any">
+  <title>Spellweaver's Odyssey</title>
+  <script src="https://www.gstatic.com/pillowfort/touch-gamepad/v1.js" crossorigin="anonymous"></script>
+  <script type="importmap">
+  {
+    "imports": {
+      "three": "https://cdn.jsdelivr.net/npm/three@0.186.1/build/three.module.js",
+      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.186.1/examples/jsm/",
+      "@dimforge/rapier3d-compat": "https://cdn.jsdelivr.net/npm/@dimforge/rapier3d-compat@0.21.0/dist/rapier.mjs"
+    }
+  }
+  </script>
+  <style>
+    @font-face {
+      font-family: 'MedievalSharp';
+      src: url('assets/fonts/MedievalSharp.ttf') format('truetype');
+      font-weight: 400;
+      font-style: normal;
+      font-display: swap;
+    }
+    @font-face {
+      font-family: 'Spectral';
+      src: url('assets/fonts/Spectral-Regular.ttf') format('truetype');
+      font-weight: 400;
+      font-style: normal;
+      font-display: swap;
+    }
+    @font-face {
+      font-family: 'Spectral';
+      src: url('assets/fonts/Spectral-Bold.ttf') format('truetype');
+      font-weight: 700;
+      font-style: normal;
+      font-display: swap;
+    }
+
+    :root {
+      --font-display: 'MedievalSharp', Georgia, serif;
+      --font-body: 'Spectral', Georgia, serif;
+      --bg-panel: rgba(16, 14, 28, 0.84);
+      --bg-panel-solid: #161326;
+      --bg-card: rgba(27, 23, 46, 0.94);
+      --border-gold: rgba(235, 193, 98, 0.65);
+      --gold: #f4cc6c;
+      --gold-dim: #c9a14a;
+      --text-main: #f8f4e8;
+      --text-muted: #c9c2d8;
+      --ember: #ff6b35;
+      --frost: #4cc9f0;
+      --tempest: #b366ff;
+      --verdant: #4ade80;
+      --astral: #f4cc6c;
+    }
+
+    * {
+      box-sizing: border-box;
+      user-select: none;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100vw;
+      height: 100dvh;
+      overflow: hidden;
+      background: #100d1d;
+      color: var(--text-main);
+      font-family: var(--font-body);
+    }
+
+    #game-canvas {
+      position: fixed;
+      inset: 0;
+      width: 100vw;
+      height: 100dvh;
+      display: block;
+      touch-action: none;
+    }
+
+    /* Low-health slow red hue pulse vignette */
+    #low-health-vignette {
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      z-index: 15;
+      opacity: 0;
+      background: radial-gradient(circle at center, rgba(220, 38, 38, 0) 45%, rgba(220, 38, 38, 0.55) 100%);
+      transition: opacity 0.4s ease;
+    }
+    #low-health-vignette.active {
+      animation: lowHpPulse 2.4s ease-in-out infinite;
+    }
+    @keyframes lowHpPulse {
+      0%, 100% { opacity: 0.25; }
+      50% { opacity: 0.85; }
+    }
+
+    /* Main UI Layer */
+    #ui-root {
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      z-index: 20;
+      padding: max(14px, env(safe-area-inset-top)) max(14px, env(safe-area-inset-right)) max(14px, env(safe-area-inset-bottom)) max(14px, env(safe-area-inset-left));
+    }
+
+    .interactive {
+      pointer-events: auto;
+    }
+
+    .hidden {
+      display: none !important;
+    }
+
+    /* Shared Fantasy Panel */
+    .grimoire-panel {
+      background: var(--bg-panel);
+      border: 1.5px solid var(--border-gold);
+      border-radius: 12px;
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55), inset 0 0 18px rgba(244, 204, 108, 0.08);
+      backdrop-filter: blur(8px);
+    }
+
+    .btn {
+      font-family: var(--font-display);
+      letter-spacing: 0.04em;
+      cursor: pointer;
+      border-radius: 9px;
+      border: 1.5px solid var(--border-gold);
+      background: linear-gradient(180deg, #332754 0%, #1e1736 100%);
+      color: var(--text-main);
+      padding: 10px 16px;
+      min-height: 44px;
+      font-size: 16px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      transition: transform 0.12s ease, filter 0.12s ease, border-color 0.12s ease;
+      text-shadow: 0 2px 4px rgba(0, 0, 0, 0.75);
+    }
+    .btn:hover:not(:disabled) {
+      filter: brightness(1.16);
+      border-color: var(--gold);
+      transform: translateY(-1px);
+    }
+    .btn:active:not(:disabled) {
+      transform: translateY(1px);
+    }
+    .btn:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+    .btn-primary {
+      background: linear-gradient(180deg, #d99b38 0%, #9b5d16 100%);
+      border-color: #ffe299;
+      color: #fffdf5;
+      font-size: 18px;
+      padding: 12px 24px;
+    }
+    .btn-sm {
+      padding: 6px 12px;
+      min-height: 38px;
+      font-size: 14px;
+    }
+
+    /* Loading Gate */
+    #loading-gate {
+      position: fixed;
+      inset: 0;
+      z-index: 60;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      background: radial-gradient(circle at center, #231942 0%, #0d0a18 100%);
+      gap: 14px;
+    }
+    #loading-gate h1 {
+      font-family: var(--font-display);
+      font-size: clamp(28px, 5vw, 48px);
+      color: var(--gold);
+      margin: 0;
+      text-shadow: 0 4px 18px rgba(244, 204, 108, 0.35);
+    }
+    #loading-status {
+      font-size: 16px;
+      color: var(--text-muted);
+    }
+
+    /* Title & Wizard Creator Overlay */
+    #title-screen {
+      position: absolute;
+      inset: 14px;
+      display: flex;
+      justify-content: space-between;
+      align-items: stretch;
+      gap: 16px;
+    }
+    .title-hero {
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      max-width: 440px;
+      padding: 8px 0;
+    }
+    .title-badge {
+      display: inline-block;
+      padding: 4px 12px;
+      border-radius: 999px;
+      background: rgba(244, 204, 108, 0.16);
+      border: 1px solid var(--border-gold);
+      color: var(--gold);
+      font-size: 13px;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      margin-bottom: 8px;
+    }
+    .title-logo {
+      font-family: var(--font-display);
+      font-size: clamp(32px, 4.8vw, 56px);
+      line-height: 1.05;
+      color: var(--gold);
+      margin: 0 0 8px 0;
+      text-shadow: 0 4px 16px rgba(0, 0, 0, 0.85), 0 0 24px rgba(244, 204, 108, 0.3);
+    }
+    .title-sub {
+      font-size: 16px;
+      color: var(--text-main);
+      margin: 0;
+      max-width: 380px;
+      text-shadow: 0 2px 6px rgba(0, 0, 0, 0.9);
+      background: rgba(16, 14, 28, 0.52);
+      padding: 8px 12px;
+      border-radius: 8px;
+      border-left: 3px solid var(--gold);
+    }
+
+    .creator-card {
+      width: min(390px, 92vw);
+      max-height: calc(100dvh - 28px);
+      overflow-y: auto;
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      align-self: center;
+    }
+    .creator-card h2 {
+      font-family: var(--font-display);
+      font-size: 22px;
+      color: var(--gold);
+      margin: 0;
+      text-align: center;
+      border-bottom: 1px solid rgba(244, 204, 108, 0.3);
+      padding-bottom: 8px;
+    }
+    .field-group {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+    .field-label {
+      font-size: 13px;
+      font-weight: 700;
+      color: var(--gold);
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+    }
+    .text-input {
+      background: rgba(10, 9, 20, 0.85);
+      border: 1.5px solid rgba(244, 204, 108, 0.45);
+      border-radius: 8px;
+      color: var(--text-main);
+      font-family: var(--font-body);
+      font-size: 15px;
+      padding: 8px 12px;
+      min-height: 40px;
+      outline: none;
+    }
+    .text-input:focus {
+      border-color: var(--gold);
+    }
+    .option-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .chip-btn {
+      flex: 1 1 auto;
+      min-width: 74px;
+      min-height: 36px;
+      padding: 6px 10px;
+      border-radius: 8px;
+      border: 1.5px solid rgba(255, 255, 255, 0.22);
+      background: rgba(25, 21, 44, 0.85);
+      color: var(--text-main);
+      font-family: var(--font-body);
+      font-size: 13px;
+      font-weight: 700;
+      cursor: pointer;
+      transition: all 0.12s ease;
+    }
+    .chip-btn.selected {
+      border-color: var(--gold);
+      background: rgba(244, 204, 108, 0.24);
+      color: #fff;
+      box-shadow: 0 0 10px rgba(244, 204, 108, 0.35);
+    }
+    .swatch-row {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .swatch {
+      width: 32px;
+      height: 32px;
+      border-radius: 50%;
+      border: 2px solid rgba(255, 255, 255, 0.35);
+      cursor: pointer;
+      transition: transform 0.12s ease;
+    }
+    .swatch.selected {
+      border-color: #fff;
+      transform: scale(1.14);
+      box-shadow: 0 0 10px var(--gold);
+    }
+    .creator-fields {
+      flex: 1 1 auto;
+      min-height: 0;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      padding-right: 2px;
+    }
+    .creator-actions {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      margin-top: 2px;
+      flex-shrink: 0;
+      background: var(--bg-panel-solid);
+      padding: 8px 0 0 0;
+      border-top: 1px solid rgba(244, 204, 108, 0.28);
+    }
+
+    @media (max-height: 480px) {
+      .title-sub { display: none; }
+      .title-logo { font-size: 32px; }
+      .creator-card {
+        width: min(500px, 64vw);
+        padding: 10px 12px;
+        gap: 6px;
+        overflow: hidden;
+      }
+      .creator-fields {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 6px 10px;
+        overflow-y: auto;
+      }
+      .creator-card h2 { font-size: 18px; padding-bottom: 4px; }
+      .text-input { min-height: 32px; padding: 4px 10px; font-size: 14px; }
+      .chip-btn { min-height: 28px; min-width: 58px; padding: 3px 6px; font-size: 12px; }
+      .swatch { width: 22px; height: 22px; }
+      .creator-actions { padding: 6px 0 0 0; }
+      .btn-primary { padding: 7px 14px; min-height: 36px; font-size: 15px; }
+      .hud-controls-hint { display: none; }
+      .hud-bottom { justify-content: flex-end; }
+    }
+
+    /* Exploration HUD */
+    #explore-hud {
+      position: absolute;
+      inset: 14px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+    }
+    .hud-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .player-status {
+      padding: 10px 14px;
+      min-width: 220px;
+      max-width: 290px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .status-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+    }
+    .wizard-name {
+      font-family: var(--font-display);
+      font-size: 18px;
+      color: var(--gold);
+    }
+    .level-pill {
+      font-size: 13px;
+      font-weight: 700;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: rgba(244, 204, 108, 0.2);
+      border: 1px solid var(--border-gold);
+      color: var(--gold);
+    }
+    .bar-wrap {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .bar-label {
+      display: flex;
+      justify-content: space-between;
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+    .bar-track {
+      height: 10px;
+      border-radius: 999px;
+      background: rgba(0, 0, 0, 0.55);
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      overflow: hidden;
+    }
+    .bar-fill {
+      height: 100%;
+      border-radius: 999px;
+      transition: width 0.25s ease;
+    }
+    .hp-fill { background: linear-gradient(90deg, #dc2626, #f87171); }
+    .xp-fill { background: linear-gradient(90deg, #7c3aed, #c084fc); }
+    .pet-fill { background: linear-gradient(90deg, #0ea5e9, #38bdf8); }
+    .currency-row {
+      display: flex;
+      gap: 12px;
+      font-size: 13px;
+      font-weight: 700;
+      color: var(--gold);
+      margin-top: 2px;
+    }
+
+    .realm-banner {
+      padding: 8px 18px;
+      text-align: center;
+      align-self: flex-start;
+    }
+    .realm-name {
+      font-family: var(--font-display);
+      font-size: 20px;
+      color: var(--gold);
+      margin: 0;
+    }
+    .realm-sub {
+      font-size: 12px;
+      color: var(--text-muted);
+      margin: 0;
+    }
+
+    .quest-tracker {
+      padding: 10px 14px;
+      width: min(290px, 44vw);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      cursor: pointer;
+      transition: border-color 0.14s ease, transform 0.14s ease;
+    }
+    .quest-tracker:hover {
+      border-color: var(--gold);
+    }
+    .quest-tracker-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      border-bottom: 1px solid rgba(244, 204, 108, 0.28);
+      padding-bottom: 4px;
+      gap: 8px;
+    }
+    .quest-tracker h3 {
+      font-family: var(--font-display);
+      font-size: 16px;
+      color: var(--gold);
+      margin: 0;
+    }
+    .quest-log-hint {
+      font-size: 11px;
+      font-weight: 700;
+      padding: 1px 6px;
+      border-radius: 5px;
+      background: rgba(244, 204, 108, 0.18);
+      border: 1px solid rgba(244, 204, 108, 0.45);
+      color: var(--gold);
+    }
+    .quest-item {
+      font-size: 13px;
+      line-height: 1.3;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+    .quest-title {
+      font-weight: 700;
+      color: #fff;
+    }
+    .quest-prog {
+      color: var(--gold);
+      font-size: 12px;
+    }
+    .quest-realm-hint {
+      font-size: 11px;
+      color: var(--text-muted);
+    }
+    .btn-mount-active {
+      background: linear-gradient(180deg, #1d6f8a 0%, #12445c 100%);
+      border-color: #67e8f9;
+      box-shadow: 0 0 12px rgba(76, 201, 240, 0.35);
+    }
+    .quest-log-filters {
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .quest-card-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .quest-badges {
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+      align-items: center;
+    }
+    .realm-pill {
+      font-size: 11px;
+      font-weight: 700;
+      padding: 2px 8px;
+      border-radius: 999px;
+      border: 1px solid rgba(255, 255, 255, 0.25);
+      background: rgba(255, 255, 255, 0.1);
+      color: #fff;
+    }
+    .status-pill {
+      font-size: 11px;
+      font-weight: 700;
+      padding: 2px 7px;
+      border-radius: 6px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      background: rgba(244, 204, 108, 0.18);
+      color: var(--gold);
+      border: 1px solid rgba(244, 204, 108, 0.45);
+    }
+    .status-pill.ready {
+      background: rgba(74, 222, 128, 0.2);
+      color: #86efac;
+      border-color: rgba(74, 222, 128, 0.6);
+    }
+    .status-pill.done {
+      background: rgba(148, 163, 184, 0.2);
+      color: #cbd5e1;
+      border-color: rgba(148, 163, 184, 0.4);
+    }
+    .reward-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-top: 2px;
+    }
+    .reward-chip {
+      font-size: 12px;
+      font-weight: 700;
+      padding: 2px 8px;
+      border-radius: 6px;
+      background: rgba(244, 204, 108, 0.14);
+      border: 1px solid rgba(244, 204, 108, 0.35);
+      color: var(--gold);
+    }
+    .reward-chip.special {
+      background: rgba(76, 201, 240, 0.18);
+      border-color: rgba(76, 201, 240, 0.55);
+      color: #bae6fd;
+    }
+
+    .hud-bottom {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-end;
+      gap: 10px;
+    }
+    .hud-controls-hint {
+      padding: 7px 12px;
+      font-size: 13px;
+      color: var(--text-muted);
+    }
+    .hud-actions {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      justify-content: flex-end;
+    }
+
+    /* Interact Prompt */
+    #interact-prompt {
+      position: absolute;
+      left: 50%;
+      bottom: 86px;
+      transform: translateX(-50%);
+      padding: 10px 18px;
+      font-family: var(--font-display);
+      font-size: 17px;
+      color: var(--gold);
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      cursor: pointer;
+    }
+    .key-badge {
+      background: var(--gold);
+      color: #161326;
+      font-weight: 700;
+      padding: 2px 8px;
+      border-radius: 6px;
+      font-family: var(--font-body);
+      font-size: 14px;
+    }
+
+    /* Toast Banner */
+    #toast-banner {
+      position: absolute;
+      top: 86px;
+      left: 50%;
+      transform: translateX(-50%);
+      padding: 10px 20px;
+      font-family: var(--font-display);
+      font-size: 18px;
+      color: #fff;
+      text-align: center;
+      z-index: 35;
+      pointer-events: none;
+      opacity: 0;
+      transition: opacity 0.25s ease;
+    }
+    #toast-banner.show {
+      opacity: 1;
+    }
+
+    /* Battle Arena HUD */
+    #battle-hud {
+      position: absolute;
+      inset: 14px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .battle-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 12px;
+    }
+    .combatant-box {
+      padding: 10px 14px;
+      min-width: 220px;
+      max-width: 310px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .pip-row {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      flex-wrap: wrap;
+    }
+    .pip-orb {
+      width: 16px;
+      height: 16px;
+      border-radius: 50%;
+      border: 1.5px solid rgba(255, 255, 255, 0.55);
+      background: #e2e8f0;
+      box-shadow: 0 0 6px rgba(255, 255, 255, 0.6);
+    }
+    .pip-orb.power {
+      background: radial-gradient(circle at 35% 35%, #fff7cc, #f59e0b);
+      border-color: #fde68a;
+      box-shadow: 0 0 10px #f59e0b;
+    }
+    .pip-orb.empty {
+      background: rgba(255, 255, 255, 0.1);
+      border-color: rgba(255, 255, 255, 0.2);
+      box-shadow: none;
+    }
+    .status-tags {
+      display: flex;
+      gap: 5px;
+      flex-wrap: wrap;
+    }
+    .status-tag {
+      font-size: 11px;
+      font-weight: 700;
+      padding: 2px 7px;
+      border-radius: 6px;
+      background: rgba(76, 201, 240, 0.2);
+      border: 1px solid rgba(76, 201, 240, 0.6);
+      color: #e0f7ff;
+    }
+    .status-tag.blade {
+      background: rgba(255, 107, 53, 0.24);
+      border-color: rgba(255, 107, 53, 0.7);
+    }
+    .status-tag.trap {
+      background: rgba(179, 102, 255, 0.24);
+      border-color: rgba(179, 102, 255, 0.7);
+    }
+
+    .battle-log-pill {
+      padding: 8px 16px;
+      text-align: center;
+      max-width: 420px;
+      font-size: 15px;
+      color: var(--gold);
+      font-weight: 700;
+      align-self: center;
+    }
+
+    /* Floating Grimoire Hand */
+    .grimoire-hand-wrap {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 8px;
+    }
+    .grimoire-toolbar {
+      display: flex;
+      gap: 10px;
+      align-items: center;
+      flex-wrap: wrap;
+      justify-content: center;
+    }
+    .card-hand {
+      display: flex;
+      gap: 10px;
+      justify-content: center;
+      align-items: flex-end;
+      flex-wrap: nowrap;
+      overflow-x: auto;
+      max-width: 100%;
+      padding: 12px 8px 4px 8px;
+    }
+    .spell-card {
+      width: 138px;
+      min-width: 132px;
+      background: linear-gradient(180deg, #2b234a 0%, #17122b 100%);
+      border: 2px solid var(--border-gold);
+      border-radius: 12px;
+      padding: 9px;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      cursor: pointer;
+      transition: transform 0.16s ease, box-shadow 0.16s ease, border-color 0.16s ease;
+      text-align: left;
+      color: var(--text-main);
+      position: relative;
+      box-shadow: 0 8px 18px rgba(0, 0, 0, 0.55);
+    }
+    .spell-card:hover:not(.disabled) {
+      transform: translateY(-10px) scale(1.03);
+      border-color: #fff3c4;
+      box-shadow: 0 14px 28px rgba(244, 204, 108, 0.35);
+      z-index: 4;
+    }
+    .spell-card.disabled {
+      opacity: 0.48;
+      cursor: not-allowed;
+      filter: grayscale(0.4);
+    }
+    .card-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 4px;
+    }
+    .card-cost {
+      width: 26px;
+      height: 26px;
+      border-radius: 50%;
+      background: #100d1d;
+      border: 1.5px solid var(--gold);
+      color: var(--gold);
+      font-family: var(--font-display);
+      font-size: 15px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+    .card-school {
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      padding: 2px 6px;
+      border-radius: 6px;
+      background: rgba(255, 255, 255, 0.12);
+    }
+    .card-title {
+      font-family: var(--font-display);
+      font-size: 15px;
+      color: #fff;
+      line-height: 1.15;
+    }
+    .card-desc {
+      font-size: 12px;
+      line-height: 1.28;
+      color: var(--text-muted);
+      flex: 1;
+    }
+    .card-meta {
+      display: flex;
+      justify-content: space-between;
+      font-size: 11px;
+      color: var(--gold);
+      border-top: 1px solid rgba(255, 255, 255, 0.14);
+      padding-top: 4px;
+    }
+
+    /* Modals (Grimoire / Dialogue / Results) */
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 40;
+      background: rgba(8, 6, 16, 0.68);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+      pointer-events: auto;
+    }
+    .modal-box {
+      width: min(760px, 95vw);
+      max-height: 88dvh;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    .modal-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 14px 18px;
+      border-bottom: 1px solid rgba(244, 204, 108, 0.3);
+      gap: 10px;
+    }
+    .modal-header h2 {
+      font-family: var(--font-display);
+      font-size: 24px;
+      color: var(--gold);
+      margin: 0;
+    }
+    .modal-tabs {
+      display: flex;
+      gap: 6px;
+      padding: 10px 18px 0 18px;
+      flex-wrap: wrap;
+    }
+    .modal-body {
+      padding: 14px 18px 18px 18px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+      gap: 10px;
+    }
+    .item-card {
+      background: rgba(24, 20, 42, 0.9);
+      border: 1.5px solid rgba(244, 204, 108, 0.35);
+      border-radius: 10px;
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+    .item-card.equipped {
+      border-color: var(--gold);
+      background: rgba(244, 204, 108, 0.14);
+    }
+    .item-title {
+      font-family: var(--font-display);
+      font-size: 16px;
+      color: var(--gold);
+    }
+    .item-stats {
+      font-size: 13px;
+      color: var(--text-muted);
+    }
+
+    /* Floating Combat Numbers */
+    #floating-numbers {
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      z-index: 30;
+      overflow: hidden;
+    }
+    .float-num {
+      position: absolute;
+      font-family: var(--font-display);
+      font-size: 32px;
+      font-weight: 700;
+      text-shadow: 0 3px 8px rgba(0, 0, 0, 0.9);
+      animation: floatUp 1.15s ease-out forwards;
+      transform: translate(-50%, -50%);
+    }
+    @keyframes floatUp {
+      0% { opacity: 1; transform: translate(-50%, -50%) scale(0.8); }
+      20% { transform: translate(-50%, -75%) scale(1.15); }
+      100% { opacity: 0; transform: translate(-50%, -140%) scale(0.95); }
+    }
+
+    /* Mobile & Portrait adjustments */
+    @media (max-width: 720px) {
+      #title-screen {
+        flex-direction: column;
+        justify-content: flex-end;
+      }
+      .title-hero {
+        max-width: 100%;
+      }
+      .title-sub {
+        display: none;
+      }
+      .creator-card {
+        width: 100%;
+        max-height: 62dvh;
+      }
+      .player-status {
+        min-width: 165px;
+        padding: 8px 10px;
+      }
+      .quest-tracker {
+        width: 175px;
+        padding: 8px 10px;
+      }
+      .realm-banner {
+        display: none;
+      }
+      .hud-controls-hint {
+        display: none;
+      }
+      .combatant-box {
+        min-width: 155px;
+        padding: 8px 10px;
+      }
+      .spell-card {
+        width: 124px;
+        min-width: 120px;
+        padding: 7px;
+      }
+    }
+
+    /* Scaling Boss Alert Banner */
+    #scaling-boss-banner {
+      position: absolute;
+      top: 132px;
+      left: 50%;
+      transform: translateX(-50%);
+      padding: 6px 16px;
+      font-family: var(--font-display);
+      font-size: 15px;
+      color: #fecaca;
+      border-color: #f87171;
+      background: rgba(69, 10, 10, 0.86);
+      box-shadow: 0 0 18px rgba(239, 68, 68, 0.45);
+      z-index: 25;
+      white-space: nowrap;
+      pointer-events: none;
+    }
+
+    /* Multi-Enemy Battle Container */
+    .enemy-team-wrap {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      justify-content: flex-end;
+      max-width: 58vw;
+    }
+    .combatant-box.enemy-targetable {
+      cursor: pointer;
+      pointer-events: auto;
+      min-width: 175px;
+      max-width: 230px;
+      transition: border-color 0.14s ease, transform 0.14s ease, box-shadow 0.14s ease;
+    }
+    .combatant-box.enemy-targetable.targeted {
+      border-color: #f4cc6c;
+      box-shadow: 0 0 18px rgba(244, 204, 108, 0.55);
+      transform: translateY(-2px);
+    }
+    .combatant-box.enemy-targetable.defeated {
+      opacity: 0.42;
+      filter: grayscale(0.8);
+      cursor: default;
+    }
+    .target-badge {
+      font-size: 10px;
+      font-weight: 700;
+      padding: 1px 6px;
+      border-radius: 5px;
+      background: rgba(244, 204, 108, 0.25);
+      border: 1px solid var(--gold);
+      color: var(--gold);
+      text-transform: uppercase;
+    }
+    .aoe-badge {
+      font-size: 10px;
+      font-weight: 700;
+      padding: 1px 5px;
+      border-radius: 5px;
+      background: rgba(255, 107, 53, 0.28);
+      border: 1px solid #ff6b35;
+      color: #fed7aa;
+    }
+
+    /* Deck Builder Locked Cards & Filters */
+    .item-card.locked-card {
+      opacity: 0.66;
+      border-color: rgba(148, 163, 184, 0.3);
+      background: rgba(16, 14, 28, 0.8);
+    }
+    .lock-pill {
+      display: inline-block;
+      font-size: 11px;
+      font-weight: 700;
+      padding: 2px 8px;
+      border-radius: 6px;
+      background: rgba(239, 68, 68, 0.2);
+      border: 1px solid rgba(248, 113, 113, 0.55);
+      color: #fca5a5;
+    }
+    .lock-pill.boss {
+      background: rgba(192, 132, 252, 0.22);
+      border-color: rgba(192, 132, 252, 0.65);
+      color: #e9d5ff;
+    }
+
+    /* Pet Minigame Canvas Stage */
+    .minigame-stage {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 10px;
+    }
+    .minigame-canvas {
+      width: 100%;
+      max-width: 560px;
+      height: auto;
+      aspect-ratio: 560 / 320;
+      border-radius: 10px;
+      border: 2px solid var(--border-gold);
+      background: #140f29;
+      touch-action: none;
+      cursor: crosshair;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.55);
+    }
+    .pet-stat-grid {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 8px;
+      margin: 6px 0;
+    }
+    .pet-stat-pill {
+      background: rgba(15, 13, 28, 0.85);
+      border: 1px solid rgba(244, 204, 108, 0.35);
+      border-radius: 8px;
+      padding: 6px 8px;
+      text-align: center;
+    }
+    .pet-stat-pill .val {
+      font-family: var(--font-display);
+      font-size: 18px;
+      color: var(--gold);
+    }
+    .pet-stat-pill .lbl {
+      font-size: 11px;
+      color: var(--text-muted);
+    }
+
+    @media (max-width: 720px) {
+      .enemy-team-wrap {
+        max-width: 100%;
+      }
+      .combatant-box.enemy-targetable {
+        min-width: 120px;
+        padding: 6px 8px;
+      }
+      .pet-stat-grid {
+        grid-template-columns: repeat(2, 1fr);
+      }
+      #scaling-boss-banner {
+        top: auto;
+        bottom: 130px;
+        font-size: 13px;
+      }
+    }
+  </style>
+</head>
+<body>
+  <canvas id="game-canvas"></canvas>
+  <div id="low-health-vignette"></div>
+  <div id="floating-numbers"></div>
+
+  <!-- Loading Gate -->
+  <div id="loading-gate" data-gate="loading">
+    <h1>Spellweaver's Odyssey</h1>
+    <div id="loading-status">Awakening the Astral Spire Network...</div>
+  </div>
+
+  <!-- Main UI Root -->
+  <div id="ui-root">
+    <!-- Title / Wizard Customization Screen -->
+    <div id="title-screen" class="hidden">
+      <div class="title-hero">
+        <div>
+          <span class="title-badge">The Shattered Realms</span>
+          <h1 class="title-logo">Spellweaver's<br>Odyssey</h1>
+          <p class="title-sub">Customize your novice spellcaster, traverse the Astral Spire Network, and master turn-based spell card duels.</p>
+        </div>
+      </div>
+
+      <div class="grimoire-panel creator-card interactive">
+        <h2>Forge Your Spellweaver</h2>
+
+        <div class="creator-fields">
+          <div class="field-group">
+            <label class="field-label" for="wizard-name-input">Wizard Name</label>
+            <input id="wizard-name-input" class="text-input" type="text" maxlength="16" value="AetherNovice">
+          </div>
+
+          <div class="field-group">
+            <span class="field-label">Elemental Affinity</span>
+            <div id="school-options" class="option-row"></div>
+          </div>
+
+          <div class="field-group">
+            <span class="field-label">Robe Palette</span>
+            <div id="robe-options" class="swatch-row"></div>
+          </div>
+
+          <div class="field-group">
+            <span class="field-label">Headgear Style</span>
+            <div id="hat-options" class="option-row"></div>
+          </div>
+
+          <div class="field-group">
+            <span class="field-label">Arcane Focus</span>
+            <div id="weapon-options" class="option-row"></div>
+          </div>
+
+          <div class="field-group">
+            <span class="field-label">Skin &amp; Hair</span>
+            <div style="display:flex; gap:12px; align-items:center; flex-wrap:wrap;">
+              <div id="skin-options" class="swatch-row"></div>
+              <div id="hair-options" class="swatch-row"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="creator-actions">
+          <button id="btn-start-new" class="btn btn-primary" data-gate="ready">Begin Odyssey</button>
+          <button id="btn-continue-save" class="btn hidden">Continue Saved Odyssey</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Toast Banner -->
+    <div id="toast-banner" class="grimoire-panel"></div>
+
+    <!-- Exploration HUD -->
+    <div id="explore-hud" class="hidden">
+      <div class="hud-top">
+        <div class="grimoire-panel player-status interactive">
+          <div class="status-header">
+            <span id="hud-name" class="wizard-name">AetherNovice</span>
+            <span id="hud-level" class="level-pill">Lv. 1</span>
+          </div>
+          <div class="bar-wrap">
+            <div class="bar-label"><span>Health</span><span id="hud-hp-text">120 / 120</span></div>
+            <div class="bar-track"><div id="hud-hp-bar" class="bar-fill hp-fill" style="width:100%"></div></div>
+          </div>
+          <div class="bar-wrap">
+            <div class="bar-label"><span>Experience</span><span id="hud-xp-text">0 / 100</span></div>
+            <div class="bar-track"><div id="hud-xp-bar" class="bar-fill xp-fill" style="width:0%"></div></div>
+          </div>
+          <div class="currency-row">
+            <span id="hud-gold">Gold: 50</span>
+            <span id="hud-essence">Essence: 2</span>
+            <span id="hud-pet">Pet Lv. 1</span>
+          </div>
+        </div>
+
+        <div class="grimoire-panel realm-banner">
+          <h2 id="hud-realm-name" class="realm-name">Sunlit Courtyard</h2>
+          <p id="hud-realm-sub" class="realm-sub">Aether Academy Hub</p>
+        </div>
+
+        <div id="hud-quest-tracker" class="grimoire-panel quest-tracker interactive" title="Open Quest Log (J)">
+          <div class="quest-tracker-header">
+            <h3>Active Quest</h3>
+            <span class="quest-log-hint">Log [J]</span>
+          </div>
+          <div id="hud-quest-list"></div>
+        </div>
+      </div>
+
+      <div id="scaling-boss-banner" class="grimoire-panel hidden"></div>
+
+      <div id="interact-prompt" class="grimoire-panel interactive hidden">
+        <span class="key-badge">E</span>
+        <span id="interact-label">Speak to Archmage Lyra</span>
+      </div>
+
+      <div class="hud-bottom">
+        <div id="controls-hint" class="grimoire-panel hud-controls-hint">
+          WASD Move · Space Jump · M Mount · J Quests · E Interact · Tab Grimoire
+        </div>
+        <div class="hud-actions interactive">
+          <button id="btn-toggle-mount" class="btn btn-sm">Mount [M]</button>
+          <button id="btn-open-quests" class="btn btn-sm">Quest Log [J]</button>
+          <button id="btn-open-grimoire" class="btn btn-sm">Grimoire</button>
+          <button id="btn-open-deck" class="btn btn-sm">Deck</button>
+          <button id="btn-toggle-mute" class="btn btn-sm">Audio: On</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Turn-Based Battle HUD -->
+    <div id="battle-hud" class="hidden">
+      <div class="battle-top">
+        <div class="grimoire-panel combatant-box">
+          <div class="status-header">
+            <span id="bat-player-name" class="wizard-name">AetherNovice</span>
+            <span id="bat-player-school" class="level-pill">Ember</span>
+          </div>
+          <div class="bar-wrap">
+            <div class="bar-label"><span>HP</span><span id="bat-player-hp-text">120 / 120</span></div>
+            <div class="bar-track"><div id="bat-player-hp-bar" class="bar-fill hp-fill" style="width:100%"></div></div>
+          </div>
+          <div id="bat-player-pips" class="pip-row"></div>
+          <div id="bat-player-tags" class="status-tags"></div>
+        </div>
+
+        <div id="bat-log" class="grimoire-panel battle-log-pill">Your Turn — Select a Spell Card!</div>
+
+        <div id="bat-enemies-wrap" class="enemy-team-wrap"></div>
+      </div>
+
+      <div class="grimoire-hand-wrap">
+        <div class="grimoire-toolbar interactive">
+          <button id="btn-battle-pass" class="btn btn-sm">Pass &amp; Draw (+Pip)</button>
+          <button id="btn-battle-flee" class="btn btn-sm">Retreat</button>
+          <button id="btn-battle-mute" class="btn btn-sm">Audio: On</button>
+        </div>
+        <div id="bat-card-hand" class="card-hand interactive"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal Container (Grimoire / Dialogue / Battle Result) -->
+  <div id="modal-backdrop" class="modal-backdrop hidden">
+    <div class="grimoire-panel modal-box">
+      <div class="modal-header">
+        <h2 id="modal-title">Grimoire</h2>
+        <button id="btn-modal-close" class="btn btn-sm">Close</button>
+      </div>
+      <div id="modal-tabs" class="modal-tabs hidden"></div>
+      <div id="modal-body" class="modal-body"></div>
+    </div>
+  </div>
+
+  <script type="module" src="dist/bundle.js"></script>
+</body>
+</html>
