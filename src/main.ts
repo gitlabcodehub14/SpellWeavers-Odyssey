@@ -1,12 +1,12 @@
 import * as THREE from 'three';
-import { createAudio } from '@pillowfort/web-kit/audio';
+import { createAudio } from './shims/pillowfortAudio';
 import {
   deleteState,
   loadState,
   registerAutoSave,
   saveState,
   setTouchControls,
-} from '@pillowfort/web-kit/platform';
+} from './shims/pillowfortPlatform';
 import {
   MountId,
   PetSnackId,
