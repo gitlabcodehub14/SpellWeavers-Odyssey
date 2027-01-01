@@ -1,22 +1,205 @@
 import {
   BattleCombatant,
+  BattleLogEntry,
   BattleState,
+  ModifierToken,
   PlayerProgression,
+  PotionId,
   SchoolId,
   SpellCardDef,
   WizardCustomization,
 } from './types';
 import {
+  advanceDailyBounties,
   CARD_MAP,
   computePlayerStats,
   computeWorldCompletion,
   ENEMY_TEMPLATES,
   GEAR_MAP,
   PET_SNACK_MAP,
+  POTION_MAP,
   QUEST_DEFS,
   SCHOOL_INFO,
   SPELL_CARDS,
 } from './data';
+
+export function buildModifierSignature(
+  name: string,
+  description: string,
+  percent: number,
+  pipCost: number
+): string {
+  return `${name.trim().toLowerCase()}|${description.trim().toLowerCase()}|${percent}|${pipCost}`;
+}
+
+export function createModifierToken(
+  cardId: string,
+  name: string,
+  description: string,
+  percent: number,
+  pipCost: number,
+  source: 'spell' | 'emergency' | 'potion' = 'spell'
+): ModifierToken {
+  return {
+    cardId,
+    name,
+    description,
+    percent,
+    pipCost,
+    source,
+    signature: buildModifierSignature(name, description, percent, pipCost),
+  };
+}
+
+export function consumeUniqueModifiers(list: ModifierToken[]): {
+  consumed: ModifierToken[];
+  remaining: ModifierToken[];
+} {
+  const seenCardIds = new Set<string>();
+  const seenSignatures = new Set<string>();
+  const consumed: ModifierToken[] = [];
+  const remaining: ModifierToken[] = [];
+  for (const tok of list) {
+    const isDuplicate = seenCardIds.has(tok.cardId) || seenSignatures.has(tok.signature);
+    if (isDuplicate) {
+      remaining.push(tok);
+    } else {
+      seenCardIds.add(tok.cardId);
+      seenSignatures.add(tok.signature);
+      consumed.push(tok);
+    }
+  }
+  return { consumed, remaining };
+}
+
+export interface SpellVfxMeta {
+  highTierAstral?: boolean;
+  stackedWards?: number;
+  stackedBlades?: number;
+}
+
+export interface CardPreviewInfo {
+  kind: 'damage' | 'heal' | 'ward' | 'blade' | 'trap' | 'utility';
+  primaryText: string;
+  secondaryText: string;
+  color: string;
+  willQueueDuplicate?: boolean;
+}
+
+export function computeCardPreview(battle: BattleState, card: SpellCardDef): CardPreviewInfo {
+  const caster = battle.player;
+  const target = battle.enemies[battle.selectedTargetIndex] || battle.enemies[0] || battle.enemy;
+  const { consumed: uniqueBlades } = consumeUniqueModifiers(caster.blades);
+
+  if (card.type === 'attack') {
+    let dmg = card.power * (1 + caster.spellPowerPct / 100);
+    let modMult = 1;
+    for (const b of uniqueBlades) modMult *= 1 + b.percent / 100;
+    const { consumed: uniqueTraps } = consumeUniqueModifiers(target.traps);
+    for (const t of uniqueTraps) modMult *= 1 + t.percent / 100;
+    dmg *= modMult;
+
+    const { consumed: uniqueWards } = consumeUniqueModifiers(target.wards);
+    for (const w of uniqueWards) dmg *= 1 - w.percent / 100;
+
+    dmg *= 1 - target.defensePct / 100;
+    const normalDmg = Math.max(5, Math.round(dmg));
+    const critDmg = Math.max(5, Math.round(dmg * 1.45));
+
+    const extras: string[] = [`Crit ${critDmg}`];
+    if (card.bonusHeal) {
+      const drainAmt = Math.round(
+        card.bonusHeal * (1 + caster.spellPowerPct / 220) * Math.min(4, modMult)
+      );
+      extras.push(`+${drainAmt} HP`);
+    }
+    if (card.aoe && battle.enemies.filter((e) => e.hp > 0).length > 1) {
+      extras.push('All Foes');
+    }
+    const modsUsed = uniqueBlades.length + uniqueTraps.length;
+    if (modsUsed > 0) extras.push(`${modsUsed}x Boost`);
+
+    return {
+      kind: 'damage',
+      primaryText: `~${normalDmg} DMG`,
+      secondaryText: extras.join(' · '),
+      color: '#fca5a5',
+    };
+  }
+
+  if (card.type === 'heal') {
+    let healRaw = card.power * (1 + caster.spellPowerPct / 200);
+    for (const b of uniqueBlades) healRaw *= 1 + b.percent / 100;
+    const normalHeal = Math.round(healRaw);
+    const critHeal = Math.round(healRaw * 1.35);
+    const extras = [`Crit +${critHeal}`];
+    if (card.bonusWard) extras.push(`-${card.bonusWard}% Ward`);
+    if (uniqueBlades.length > 0) extras.push(`${uniqueBlades.length}x Blade`);
+    return {
+      kind: 'heal',
+      primaryText: `+${normalHeal} HP`,
+      secondaryText: extras.join(' · '),
+      color: '#86efac',
+    };
+  }
+
+  const candidateSig = buildModifierSignature(card.name, card.description, card.power, card.pipCost);
+  const checkDup = (list: ModifierToken[]) =>
+    list.some((t) => t.cardId === card.id || t.signature === candidateSig);
+
+  if (card.type === 'blade') {
+    const isDup = checkDup(caster.blades);
+    return {
+      kind: 'blade',
+      primaryText: `+${card.power}% Hit`,
+      secondaryText: isDup ? 'Queued (Same card)' : uniqueBlades.length > 0 ? `Stacks (${uniqueBlades.length + 1}x)` : 'Next Attack/Heal',
+      color: '#fde68a',
+      willQueueDuplicate: isDup,
+    };
+  }
+
+  if (card.type === 'ward') {
+    const isDup = checkDup(caster.wards);
+    const { consumed: uw } = consumeUniqueModifiers(caster.wards);
+    return {
+      kind: 'ward',
+      primaryText: `-${card.power}% Guard`,
+      secondaryText: isDup ? 'Queued (Same ward)' : uw.length > 0 ? `Stacks (${uw.length + 1}x)` : 'Next Enemy Hit',
+      color: '#7dd3fc',
+      willQueueDuplicate: isDup,
+    };
+  }
+
+  if (card.type === 'trap') {
+    const isDup = checkDup(target.traps);
+    const { consumed: ut } = consumeUniqueModifiers(target.traps);
+    return {
+      kind: 'trap',
+      primaryText: `+${card.power}% Trap`,
+      secondaryText: isDup ? 'Queued on target' : ut.length > 0 ? `Stacks (${ut.length + 1}x)` : `On ${target.name.split(' ')[0]}`,
+      color: '#d8b4fe',
+      willQueueDuplicate: isDup,
+    };
+  }
+
+  // Utility
+  const parts: string[] = [];
+  if (card.bonusHeal) {
+    let hRaw = card.bonusHeal * (1 + caster.spellPowerPct / 200);
+    for (const b of uniqueBlades) hRaw *= 1 + b.percent / 100;
+    parts.push(`+${Math.round(hRaw)} HP`);
+  }
+  if (card.bonusWard) parts.push(`-${card.bonusWard}% Ward`);
+  if (card.grantPips) parts.push(`+${card.grantPips} Pip${card.grantPips > 1 ? 's' : ''}`);
+  if (card.drawCards) parts.push(`+${card.drawCards} Card${card.drawCards > 1 ? 's' : ''}`);
+
+  return {
+    kind: 'utility',
+    primaryText: parts[0] || 'Arcane Surge',
+    secondaryText: parts.slice(1).join(' · ') || 'Utility',
+    color: '#f4cc6c',
+  };
+}
 
 export interface BattleCallbacks {
   onPlaySfx: (key: string) => void;
@@ -26,10 +209,13 @@ export interface BattleCallbacks {
     hitAmount: number,
     missed: boolean,
     targetIndex?: number,
-    isCrit?: boolean
+    isCrit?: boolean,
+    vfxMeta?: SpellVfxMeta
   ) => void;
+  onBossEvent?: (title: string, phase: number, isAstral: boolean, isCheat: boolean) => void;
   onStateChange: () => void;
   onBattleFinished: (victory: boolean, summaryLines: string[]) => void;
+  onSpellBroadcast?: (spellName: string, school: SchoolId) => void;
 }
 
 export class BattleEngine {
@@ -51,7 +237,7 @@ export class BattleEngine {
   ): BattleState {
     const template = ENEMY_TEMPLATES[enemyTemplateId] || ENEMY_TEMPLATES.courtyard_golem;
     const stats = computePlayerStats(prog);
-    const startHp = Math.max(Math.min(prog.hp, stats.maxHp), Math.round(stats.maxHp * 0.35));
+    const startHp = Math.max(Math.min(prog.hp, stats.maxHp), Math.round(stats.maxHp * 0.45));
 
     const player: BattleCombatant = {
       id: 'player',
@@ -75,9 +261,6 @@ export class BattleEngine {
     if (template.isScalingBoss) {
       const comp = computeWorldCompletion(prog);
       scalingTier = comp.tier;
-      const bossPipChance = Math.min(90, 42 + comp.tier * 8);
-      const startPips = [this.rollPip(bossPipChance), this.rollPip(bossPipChance)];
-      if (comp.tier >= 3) startPips.push(this.rollPip(bossPipChance));
       enemies.push({
         id: 'enemy_0',
         templateId: template.id,
@@ -85,27 +268,24 @@ export class BattleEngine {
         school: template.school,
         hp: comp.scaledBossHp,
         maxHp: comp.scaledBossHp,
-        pips: startPips,
+        pips: [this.rollPip(35), this.rollPip(35)],
         blades: [],
         wards: [],
         traps: [],
         spellPowerPct: comp.scaledBossSpellPower,
-        powerPipChance: bossPipChance,
+        powerPipChance: 28 + comp.tier * 6,
         defensePct: comp.scaledBossDefense,
-        critChancePct: Math.min(30, 12 + comp.tier * 3),
+        critChancePct: 8 + comp.tier * 2,
         deckIds: comp.scaledBossDeck,
+        bossPhase: 1,
+        bossMaxPhase: 3,
+        activeCheats: [
+          'Blade Tax: Holding 3+ unique blades triggers Vex’s siphon (+20% Blade & -25% Ward).',
+          'Arcane Tempo: Every 3rd round grants +1 Pip & places +20% Trap.',
+          'Phase Shifts at 66% HP (Tempest Overload) and 33% HP (Astral Singularity).',
+        ],
       });
     } else {
-      const enemyPipChance = Math.min(
-        90,
-        32 + template.level * 7 + (template.isFinalBoss ? 18 : template.isBoss ? 12 : 0)
-      );
-      const enemyStartPips = template.isFinalBoss
-        ? [this.rollPip(75), this.rollPip(70), this.rollPip(60)]
-        : template.isBoss
-          ? [this.rollPip(65), this.rollPip(55)]
-          : [this.rollPip(40), this.rollPip(25)];
-
       enemies.push({
         id: 'enemy_0',
         templateId: template.id,
@@ -113,16 +293,25 @@ export class BattleEngine {
         school: template.school,
         hp: template.maxHp,
         maxHp: template.maxHp,
-        pips: enemyStartPips,
+        pips: template.isFinalBoss
+          ? [this.rollPip(50), this.rollPip(50)]
+          : [this.rollPip(25)],
         blades: [],
         wards: [],
         traps: [],
-        spellPowerPct:
-          10 + (template.level - 1) * 11 + (template.isFinalBoss ? 22 : template.isBoss ? 14 : 0),
-        powerPipChance: enemyPipChance,
-        defensePct: template.isFinalBoss ? 26 : template.isBoss ? 18 : Math.min(18, template.level * 2),
-        critChancePct: template.isFinalBoss ? 24 : template.isBoss ? 16 : Math.min(14, 5 + template.level),
+        spellPowerPct: (template.level - 1) * 6,
+        powerPipChance: 20 + template.level * 6,
+        defensePct: template.isFinalBoss ? 14 : template.isBoss ? 8 : 0,
+        critChancePct: template.isFinalBoss ? 14 : template.isBoss ? 8 : 4,
         deckIds: template.deckIds,
+        bossPhase: template.isFinalBoss ? 1 : undefined,
+        bossMaxPhase: template.isFinalBoss ? 2 : undefined,
+        activeCheats: template.isFinalBoss
+          ? [
+              'Blade Tax: Holding 3+ unique blades grants Malakor -25% Ward & +20% Blade.',
+              'Phase Shift at 50% HP: Abyssal Eclipse (+12% Pwr, +15% Crit, -35% Ward).',
+            ]
+          : undefined,
       });
 
       // Spawn accompanying minions for multi-enemy boss encounters
@@ -137,14 +326,14 @@ export class BattleEngine {
             school: mTpl.school,
             hp: mTpl.maxHp,
             maxHp: mTpl.maxHp,
-            pips: [this.rollPip(50), this.rollPip(40)],
+            pips: [this.rollPip(30)],
             blades: [],
             wards: [],
             traps: [],
-            spellPowerPct: 8 + (mTpl.level - 1) * 9,
-            powerPipChance: Math.min(80, 30 + mTpl.level * 6),
-            defensePct: 12,
-            critChancePct: 12,
+            spellPowerPct: (mTpl.level - 1) * 5,
+            powerPipChance: 20 + mTpl.level * 5,
+            defensePct: 4,
+            critChancePct: 6,
             isMinion: true,
             deckIds: mTpl.deckIds,
           });
@@ -155,8 +344,9 @@ export class BattleEngine {
     const deck = [...prog.deckCardIds];
     this.shuffle(deck);
 
-    const introLog =
-      enemies.length > 1
+    const introLog = template.isScalingBoss
+      ? `Phase 1 (Arcane Duelist): ${enemies[0].name} watches your blades closely! Select a spell card.`
+      : enemies.length > 1
         ? `${enemies[0].name} and ${enemies.length - 1} elemental minions surround you! Select a target & cast!`
         : `${enemies[0].name} challenges you! Choose a spell card.`;
 
@@ -173,10 +363,12 @@ export class BattleEngine {
       emergencyWardUsed: false,
       scalingTier,
       isMultiEnemy: enemies.length > 1,
+      triggeredPhases: [],
       drawPile: deck,
       hand: [],
       discardPile: [],
       log: introLog,
+      logHistory: [{ round: 1, text: introLog, kind: 'system' }],
     };
 
     this.drawToHand(5);
@@ -285,6 +477,16 @@ export class BattleEngine {
     return true;
   }
 
+  private pushLog(text: string, kind: BattleLogEntry['kind'] = 'system'): void {
+    const st = this.state;
+    if (!st) return;
+    st.log = text;
+    st.logHistory.push({ round: st.round, text, kind });
+    if (st.logHistory.length > 40) {
+      st.logHistory.shift();
+    }
+  }
+
   public passTurn(prog: PlayerProgression): boolean {
     const st = this.state;
     if (!st || !st.active || st.turn !== 'player') return false;
@@ -294,11 +496,85 @@ export class BattleEngine {
       st.player.pips.push(this.rollPip(st.player.powerPipChance));
     }
     this.drawToHand(6);
-    st.log = 'You channel focus, drawing a card and gathering an extra pip.';
+    this.pushLog('You channel focus, drawing a card and gathering an extra pip.', 'player');
     this.cb.onPlaySfx('card_draw');
     this.cb.onStateChange();
 
     this.schedule(0.7, () => this.beginEnemyPhase(prog));
+    return true;
+  }
+
+  public usePotion(potionId: PotionId, prog: PlayerProgression): boolean {
+    const st = this.state;
+    if (!st || !st.active || st.turn !== 'player') return false;
+    const qty = prog.potions[potionId] || 0;
+    const recipe = POTION_MAP[potionId];
+    if (!recipe || qty <= 0) return false;
+
+    prog.potions[potionId] = qty - 1;
+    const parts: string[] = [];
+
+    if (recipe.fullHeal) {
+      const gained = st.player.maxHp - st.player.hp;
+      st.player.hp = st.player.maxHp;
+      parts.push(`Full HP (+${Math.max(0, gained)})`);
+    } else if (recipe.healAmount) {
+      const prev = st.player.hp;
+      st.player.hp = Math.min(st.player.maxHp, st.player.hp + recipe.healAmount);
+      parts.push(`+${st.player.hp - prev} HP`);
+    }
+
+    if (recipe.battleWardPct) {
+      const wName = recipe.battleWardName || `${recipe.name} Ward`;
+      st.player.wards.push(
+        createModifierToken(
+          `potion_ward_${recipe.id}`,
+          wName,
+          recipe.description,
+          recipe.battleWardPct,
+          0,
+          'potion'
+        )
+      );
+      parts.push(`-${recipe.battleWardPct}% ${wName}`);
+    }
+
+    if (recipe.battleGrantPips) {
+      for (let i = 0; i < recipe.battleGrantPips && st.player.pips.length < 7; i++) {
+        st.player.pips.push(this.rollPip(Math.min(95, st.player.powerPipChance + 25)));
+      }
+      parts.push(`+${recipe.battleGrantPips} Pips`);
+    }
+
+    if (recipe.battleDrawCards) {
+      this.drawToHand(Math.min(7, st.hand.length + recipe.battleDrawCards));
+      parts.push(`+${recipe.battleDrawCards} Card`);
+    }
+
+    if (recipe.buff) {
+      prog.activeBuffs = (prog.activeBuffs || []).filter((b) => b.id !== recipe.id && b.battlesRemaining > 0);
+      prog.activeBuffs.push({
+        id: recipe.id,
+        label: recipe.buff.label,
+        spellPowerPct: recipe.buff.spellPowerPct,
+        powerPipPct: recipe.buff.powerPipPct,
+        critPct: recipe.buff.critPct,
+        defensePct: recipe.buff.defensePct,
+        battlesRemaining: recipe.buff.battles,
+      });
+      const stats = computePlayerStats(prog);
+      st.player.spellPowerPct = stats.spellPowerPct;
+      st.player.powerPipChance = stats.powerPipChance;
+      st.player.critChancePct = stats.critChancePct;
+      st.player.defensePct = stats.defensePct;
+      parts.push(`${recipe.buff.label} (${recipe.buff.battles} battles)`);
+    }
+
+    prog.hp = st.player.hp;
+    this.pushLog(`Drank ${recipe.name}: ${parts.join(', ')}!`, 'player');
+    this.cb.onPlaySfx('spell_verdant');
+    this.cb.onSpellBroadcast?.(recipe.name, recipe.category === 'mana_buff' ? 'astral' : 'verdant');
+    this.cb.onStateChange();
     return true;
   }
 
@@ -319,91 +595,200 @@ export class BattleEngine {
     const roll = Math.random() * 100;
     const missed = roll > card.accuracy;
 
+    const highTierAstral =
+      card.school === 'astral' &&
+      (card.pipCost >= 3 || card.unlockSource === 'scaling_boss' || card.unlockSource === 'final_boss');
+
     if (missed) {
-      st.log = `${caster.name}'s ${card.name} fizzled!`;
+      this.pushLog(`${caster.name}'s ${card.name} fizzled!`, 'player');
       this.cb.onCastVfx('player', card, 0, true, st.selectedTargetIndex);
     } else if (card.type === 'attack') {
       const isCrit = Math.random() * 100 < caster.critChancePct;
-      const bladeBonus = caster.blades.length > 0 ? caster.blades.shift()! : 0;
+      // Stack ALL unique blades (different card/name/description/percent/pipCost)
+      const { consumed: usedBlades, remaining: remBlades } = consumeUniqueModifiers(caster.blades);
+      caster.blades = remBlades;
 
       const targetIndices = card.aoe
         ? st.enemies.map((e, i) => (e.hp > 0 ? i : -1)).filter((i) => i >= 0)
         : [st.selectedTargetIndex];
 
       let totalDmg = 0;
+      let totalDrainBoostMult = 1;
+      const stackSummary: string[] = [];
+      if (usedBlades.length > 0) {
+        stackSummary.push(`${usedBlades.length} Blade${usedBlades.length > 1 ? 's' : ''}`);
+      }
+      let totalTrapsUsed = 0;
+      let totalWardsUsed = 0;
+
       for (const idx of targetIndices) {
         const target = st.enemies[idx];
         if (!target || target.hp <= 0) continue;
+
         let dmg = card.power * (1 + caster.spellPowerPct / 100);
-        if (bladeBonus > 0) dmg *= 1 + bladeBonus / 100;
-        if (target.traps.length > 0) {
-          const trap = target.traps.shift()!;
-          dmg *= 1 + trap / 100;
+        let modifierMult = 1;
+        for (const b of usedBlades) {
+          modifierMult *= 1 + b.percent / 100;
         }
-        if (target.wards.length > 0) {
-          const ward = target.wards.shift()!;
-          dmg *= 1 - ward / 100;
+
+        const { consumed: usedTraps, remaining: remTraps } = consumeUniqueModifiers(target.traps);
+        target.traps = remTraps;
+        totalTrapsUsed += usedTraps.length;
+        for (const t of usedTraps) {
+          modifierMult *= 1 + t.percent / 100;
         }
+        dmg *= modifierMult;
+        if (idx === targetIndices[0]) {
+          totalDrainBoostMult = modifierMult;
+        }
+
+        const { consumed: usedWards, remaining: remWards } = consumeUniqueModifiers(target.wards);
+        target.wards = remWards;
+        totalWardsUsed += usedWards.length;
+        for (const w of usedWards) {
+          dmg *= 1 - w.percent / 100;
+        }
+
         dmg *= 1 - target.defensePct / 100;
         if (isCrit) dmg *= 1.45;
         const finalDmg = Math.max(5, Math.round(dmg));
         target.hp = Math.max(0, target.hp - finalDmg);
         totalDmg += finalDmg;
-        this.cb.onCastVfx('player', card, finalDmg, false, idx, isCrit);
+        this.cb.onCastVfx('player', card, finalDmg, false, idx, isCrit, {
+          highTierAstral,
+          stackedWards: usedWards.length,
+          stackedBlades: usedBlades.length,
+        });
       }
 
+      if (totalTrapsUsed > 0) {
+        stackSummary.push(`${totalTrapsUsed} Trap${totalTrapsUsed > 1 ? 's' : ''}`);
+      }
+      if (totalWardsUsed > 0) {
+        stackSummary.push(`${totalWardsUsed} Ward${totalWardsUsed > 1 ? 's' : ''}`);
+      }
+
+      let drainHealText = '';
       if (card.bonusHeal) {
-        const h = Math.round(card.bonusHeal * (1 + caster.spellPowerPct / 220));
+        const h = Math.round(
+          card.bonusHeal * (1 + caster.spellPowerPct / 220) * Math.min(4, totalDrainBoostMult)
+        );
         caster.hp = Math.min(caster.maxHp, caster.hp + h);
+        drainHealText = ` (+${h} HP drained!)`;
       }
       if (card.bonusWard) {
-        caster.wards.push(card.bonusWard);
+        caster.wards.push(
+          createModifierToken(
+            `${card.id}_ward`,
+            `${card.name} Ward`,
+            card.description,
+            card.bonusWard,
+            card.pipCost,
+            'spell'
+          )
+        );
       }
 
       this.cb.onPlaySfx(`spell_${card.school === 'astral' ? 'tempest' : card.school}`);
+      this.cb.onSpellBroadcast?.(card.name, card.school);
       const critTag = isCrit ? ' CRITICAL!' : '';
-      st.log = card.aoe
-        ? `${caster.name} unleashes ${card.name} hitting ALL foes (${totalDmg} total dmg)!${critTag}`
-        : `${caster.name} casts ${card.name} for ${totalDmg} ${SCHOOL_INFO[card.school].name} damage!${critTag}`;
+      const stackTag = stackSummary.length > 0 ? ` [Stacked: ${stackSummary.join(', ')}]` : '';
+      this.pushLog(
+        card.aoe
+          ? `${caster.name} unleashes ${card.name} hitting ALL foes (${totalDmg} total dmg)!${drainHealText}${critTag}${stackTag}`
+          : `${caster.name} casts ${card.name} for ${totalDmg} ${SCHOOL_INFO[card.school].name} damage!${drainHealText}${critTag}${stackTag}`,
+        'player'
+      );
     } else if (card.type === 'heal') {
       const isCrit = Math.random() * 100 < caster.critChancePct;
-      const healAmt = Math.round(card.power * (1 + caster.spellPowerPct / 200) * (isCrit ? 1.35 : 1));
+      // Stack unique blades into heal spells as well
+      const { consumed: usedBlades, remaining: remBlades } = consumeUniqueModifiers(caster.blades);
+      caster.blades = remBlades;
+      let healRaw = card.power * (1 + caster.spellPowerPct / 200);
+      for (const b of usedBlades) {
+        healRaw *= 1 + b.percent / 100;
+      }
+      if (isCrit) healRaw *= 1.35;
+      const healAmt = Math.round(healRaw);
       caster.hp = Math.min(caster.maxHp, caster.hp + healAmt);
-      if (card.bonusWard) caster.wards.push(card.bonusWard);
-      st.log = `${caster.name} casts ${card.name}, restoring +${healAmt} HP!${isCrit ? ' CRITICAL!' : ''}`;
+      if (card.bonusWard) {
+        caster.wards.push(
+          createModifierToken(
+            `${card.id}_ward`,
+            `${card.name} Ward`,
+            card.description,
+            card.bonusWard,
+            card.pipCost,
+            'spell'
+          )
+        );
+      }
+      const stackTag =
+        usedBlades.length > 0
+          ? ` [Stacked: ${usedBlades.length} Blade${usedBlades.length > 1 ? 's' : ''}]`
+          : '';
+      this.pushLog(
+        `${caster.name} casts ${card.name}, restoring +${healAmt} HP!${isCrit ? ' CRITICAL!' : ''}${stackTag}`,
+        'player'
+      );
       this.cb.onPlaySfx('spell_verdant');
+      this.cb.onSpellBroadcast?.(card.name, card.school);
       this.cb.onCastVfx('player', card, healAmt, false, st.selectedTargetIndex, isCrit);
     } else if (card.type === 'ward') {
-      caster.wards.push(card.power);
+      caster.wards.push(
+        createModifierToken(card.id, card.name, card.description, card.power, card.pipCost, 'spell')
+      );
       if (card.bonusHeal) {
         caster.hp = Math.min(caster.maxHp, caster.hp + card.bonusHeal);
       }
       if (card.drawCards) {
         this.drawToHand(Math.min(7, st.hand.length + card.drawCards));
       }
-      st.log = `${caster.name} raises ${card.name} (-${card.power}% next incoming hit)!`;
+      this.pushLog(`${caster.name} raises ${card.name} (-${card.power}% incoming hit, stacks with unique wards)!`, 'player');
       this.cb.onPlaySfx('shield_ward');
+      this.cb.onSpellBroadcast?.(card.name, card.school);
       this.cb.onCastVfx('player', card, card.power, false, st.selectedTargetIndex);
     } else if (card.type === 'blade') {
-      caster.blades.push(card.power);
-      st.log = `${caster.name} weaves ${card.name} (+${card.power}% next attack)!`;
+      caster.blades.push(
+        createModifierToken(card.id, card.name, card.description, card.power, card.pipCost, 'spell')
+      );
+      this.pushLog(`${caster.name} weaves ${card.name} (+${card.power}%, stacks with unique blades)!`, 'player');
       this.cb.onPlaySfx('shield_ward');
+      this.cb.onSpellBroadcast?.(card.name, card.school);
       this.cb.onCastVfx('player', card, card.power, false, st.selectedTargetIndex);
     } else if (card.type === 'trap') {
       const target = st.enemies[st.selectedTargetIndex];
-      if (target) target.traps.push(card.power);
-      st.log = `${caster.name} places ${card.name} (+${card.power}% next hit on ${target?.name || 'foe'})!`;
+      if (target) {
+        target.traps.push(
+          createModifierToken(card.id, card.name, card.description, card.power, card.pipCost, 'spell')
+        );
+      }
+      this.pushLog(`${caster.name} places ${card.name} (+${card.power}% on ${target?.name || 'foe'}, stacks with unique traps)!`, 'player');
       this.cb.onPlaySfx('card_play');
+      this.cb.onSpellBroadcast?.(card.name, card.school);
       this.cb.onCastVfx('player', card, card.power, false, st.selectedTargetIndex);
     } else if (card.type === 'utility') {
       const parts: string[] = [];
       if (card.bonusHeal) {
-        const h = Math.round(card.bonusHeal * (1 + caster.spellPowerPct / 200));
+        const { consumed: usedBlades, remaining: remBlades } = consumeUniqueModifiers(caster.blades);
+        caster.blades = remBlades;
+        let hRaw = card.bonusHeal * (1 + caster.spellPowerPct / 200);
+        for (const b of usedBlades) hRaw *= 1 + b.percent / 100;
+        const h = Math.round(hRaw);
         caster.hp = Math.min(caster.maxHp, caster.hp + h);
         parts.push(`+${h} HP`);
       }
       if (card.bonusWard) {
-        caster.wards.push(card.bonusWard);
+        caster.wards.push(
+          createModifierToken(
+            `${card.id}_ward`,
+            `${card.name} Ward`,
+            card.description,
+            card.bonusWard,
+            card.pipCost,
+            'spell'
+          )
+        );
         parts.push(`-${card.bonusWard}% Ward`);
       }
       if (card.grantPips) {
@@ -416,14 +801,26 @@ export class BattleEngine {
         this.drawToHand(Math.min(7, st.hand.length + card.drawCards));
         parts.push(`+${card.drawCards} Card${card.drawCards > 1 ? 's' : ''}`);
       }
-      st.log = `${caster.name} channels ${card.name}: ${parts.join(', ')}!`;
+      this.pushLog(`${caster.name} channels ${card.name}: ${parts.join(', ')}!`, 'player');
       this.cb.onPlaySfx('shield_ward');
-      this.cb.onCastVfx('player', card, card.bonusHeal || card.bonusWard || card.grantPips || 1, false, st.selectedTargetIndex);
+      this.cb.onSpellBroadcast?.(card.name, card.school);
+      this.cb.onCastVfx('player', card, card.bonusHeal || card.bonusWard || card.grantPips || 1, false, st.selectedTargetIndex, false, { highTierAstral });
+    }
+
+    // Evaluate multi-phase boss thresholds & responsive boss cheats after player action
+    if (!missed) {
+      this.evaluateBossReactionsAfterPlayerAction(card);
     }
 
     prog.hp = st.player.hp;
     this.ensureValidTarget();
     this.cb.onStateChange();
+
+    if (st.player.hp <= 0) {
+      st.turn = 'defeat';
+      this.schedule(0.95, () => this.finishDefeat(prog));
+      return;
+    }
 
     const anyAlive = st.enemies.some((e) => e.hp > 0);
     if (!anyAlive) {
@@ -435,9 +832,238 @@ export class BattleEngine {
     this.schedule(1.0, () => this.beginEnemyPhase(prog));
   }
 
+  private evaluateBossReactionsAfterPlayerAction(card: SpellCardDef): void {
+    const st = this.state;
+    if (!st) return;
+    const boss = st.enemies[0];
+    if (!boss || boss.hp <= 0) return;
+    const tpl = ENEMY_TEMPLATES[st.enemyTemplateId];
+    if (!tpl) return;
+
+    const triggered = st.triggeredPhases || (st.triggeredPhases = []);
+    const hpRatio = boss.hp / boss.maxHp;
+    const tier = st.scalingTier || 1;
+
+    if (tpl.isScalingBoss) {
+      // Phase 2 at <= 66% HP: Tempest Overload
+      if (hpRatio <= 0.66 && !triggered.includes(2)) {
+        triggered.push(2);
+        boss.bossPhase = 2;
+        boss.spellPowerPct += 12;
+        boss.powerPipChance = Math.min(90, boss.powerPipChance + 10);
+        for (let i = 0; i < 2 && boss.pips.length < 7; i++) {
+          boss.pips.push({ power: true });
+        }
+        boss.wards.push(
+          createModifierToken(
+            'boss_tempest_overload_ward',
+            'Tempest Overload Ward',
+            'Phase 2 storm surge barrier.',
+            35,
+            0,
+            'spell'
+          )
+        );
+        boss.deckIds = Array.from(
+          new Set([
+            ...(boss.deckIds || []),
+            'chain_lightning',
+            'astral_meteor',
+            'tempest_blade',
+            'frost_barrier',
+          ])
+        );
+        boss.activeCheats = [
+          'Blade Tax: 3+ unique player blades triggers siphon (+20% Blade & -25% Ward).',
+          'Static Retaliation (Phase 2+): 4+ Pip casts or Heals trigger a lightning counter +25% Trap!',
+          'Phase 3 Shift at 33% HP: Astral Singularity.',
+        ];
+        const msg = `⚡ PHASE 2 — TEMPEST OVERLOAD! ${boss.name} surges (+12% Pwr, +2 Power Pips, -35% Ward)!`;
+        this.pushLog(msg, 'phase');
+        this.cb.onPlaySfx('spell_tempest');
+        this.cb.onBossEvent?.('PHASE 2: TEMPEST OVERLOAD!', 2, false, false);
+      }
+
+      // Phase 3 at <= 33% HP: Astral Singularity
+      if (hpRatio <= 0.33 && !triggered.includes(3)) {
+        triggered.push(3);
+        boss.bossPhase = 3;
+        boss.spellPowerPct += 15;
+        boss.critChancePct = Math.min(55, boss.critChancePct + 15);
+        boss.wards.push(
+          createModifierToken(
+            'boss_cosmic_barrier_ward',
+            'Cosmic Singularity Ward',
+            'Phase 3 astral barrier.',
+            40,
+            0,
+            'spell'
+          )
+        );
+        st.player.traps.push(
+          createModifierToken(
+            'boss_singularity_trap',
+            'Singularity Trap',
+            'Boss Phase 3 cosmic vulnerability.',
+            30,
+            0,
+            'spell'
+          )
+        );
+        boss.deckIds = Array.from(
+          new Set([
+            ...(boss.deckIds || []),
+            'starfall_barrage',
+            'astral_supernova',
+            'phoenix_nova',
+            'glacial_fortress',
+          ])
+        );
+        boss.activeCheats = [
+          'Blade Tax: 3+ unique player blades triggers siphon.',
+          'Static Retaliation: 4+ Pip casts or Heals trigger lightning counter +25% Trap.',
+          'Astral Singularity (Phase 3): +15% Crit & Astral Supernova unleashed!',
+        ];
+        const msg = `✦ PHASE 3 — ASTRAL SINGULARITY! ${boss.name} shatters limits (+15% Pwr, +15% Crit, -40% Ward, +30% Trap)!`;
+        this.pushLog(msg, 'phase');
+        this.cb.onPlaySfx('level_up');
+        this.cb.onBossEvent?.('PHASE 3: ASTRAL SINGULARITY!', 3, true, false);
+      }
+
+      // Reactive Cheat 1: Blade Tax if player holds 3+ unique blades
+      const { consumed: playerUniqueBlades } = consumeUniqueModifiers(st.player.blades);
+      if (playerUniqueBlades.length >= 3) {
+        boss.blades.push(
+          createModifierToken(
+            'cheat_blade_tax_edge',
+            'Siphoned Edge',
+            'Cheat triggered by 3+ player blades.',
+            20,
+            0,
+            'spell'
+          )
+        );
+        boss.wards.push(
+          createModifierToken(
+            'cheat_blade_tax_ward',
+            'Dampening Ward',
+            'Cheat counter-ward triggered by 3+ blades.',
+            25,
+            0,
+            'spell'
+          )
+        );
+        const msg = `★ BOSS CHEAT — Blade Tax! ${boss.name} counters your stacked blades (+20% Blade, -25% Ward)!`;
+        this.pushLog(msg, 'cheat');
+        this.cb.onPlaySfx('shield_ward');
+        this.cb.onBossEvent?.('BOSS CHEAT: BLADE TAX!', boss.bossPhase || 1, false, true);
+      }
+
+      // Reactive Cheat 2 (Phase 2+): Static Retaliation on 4+ Pip cards or Heals
+      if ((boss.bossPhase || 1) >= 2 && (card.pipCost >= 4 || card.type === 'heal')) {
+        const boltDmg = Math.max(12, Math.round(16 + tier * 5));
+        st.player.hp = Math.max(0, st.player.hp - boltDmg);
+        st.player.traps.push(
+          createModifierToken(
+            'cheat_static_retaliation_trap',
+            'Static Trap',
+            'Phase 2+ cheat trap from heavy cast or heal.',
+            25,
+            0,
+            'spell'
+          )
+        );
+        const msg = `★ BOSS CHEAT — Static Retaliation! ${boss.name} zaps you for ${boltDmg} shock dmg & places +25% Trap!`;
+        this.pushLog(msg, 'cheat');
+        this.cb.onPlaySfx('hit_impact');
+        this.cb.onBossEvent?.(`STATIC RETALIATION (-${boltDmg})!`, boss.bossPhase || 2, false, true);
+      }
+    } else if (tpl.isFinalBoss) {
+      // Final Boss 2-Phase shift at <= 50% HP
+      if (hpRatio <= 0.5 && !triggered.includes(2)) {
+        triggered.push(2);
+        boss.bossPhase = 2;
+        boss.spellPowerPct += 12;
+        boss.critChancePct = Math.min(50, boss.critChancePct + 15);
+        for (let i = 0; i < 2 && boss.pips.length < 7; i++) {
+          boss.pips.push({ power: true });
+        }
+        boss.wards.push(
+          createModifierToken(
+            'boss_sovereign_eclipse_ward',
+            'Abyssal Eclipse Ward',
+            'Final Boss Phase 2 sovereign shield.',
+            35,
+            0,
+            'spell'
+          )
+        );
+        boss.activeCheats = [
+          'Blade Tax: 3+ unique player blades grants Malakor -25% Ward & +20% Blade.',
+          'Abyssal Eclipse (Phase 2): +12% Spell Power & +15% Crit unlocked!',
+        ];
+        const msg = `✦ PHASE 2 — ABYSSAL ECLIPSE! ${boss.name} awakens (+12% Pwr, +15% Crit, -35% Ward)!`;
+        this.pushLog(msg, 'phase');
+        this.cb.onPlaySfx('level_up');
+        this.cb.onBossEvent?.('PHASE 2: ABYSSAL ECLIPSE!', 2, true, false);
+      }
+
+      const { consumed: playerUniqueBlades } = consumeUniqueModifiers(st.player.blades);
+      if (playerUniqueBlades.length >= 3) {
+        boss.blades.push(
+          createModifierToken(
+            'cheat_sovereign_blade',
+            'Sovereign Ambition',
+            'Counter-blade triggered by 3+ player blades.',
+            20,
+            0,
+            'spell'
+          )
+        );
+        boss.wards.push(
+          createModifierToken(
+            'cheat_sovereign_ward',
+            'Sovereign Ward',
+            'Counter-ward triggered by 3+ player blades.',
+            25,
+            0,
+            'spell'
+          )
+        );
+        const msg = `★ BOSS CHEAT — Sovereign Tax! ${boss.name} counters your blades (+20% Blade, -25% Ward)!`;
+        this.pushLog(msg, 'cheat');
+        this.cb.onPlaySfx('shield_ward');
+        this.cb.onBossEvent?.('BOSS CHEAT: SOVEREIGN TAX!', boss.bossPhase || 1, true, true);
+      }
+    }
+  }
+
   private beginEnemyPhase(prog: PlayerProgression): void {
     const st = this.state;
     if (!st || !st.active) return;
+
+    // Scaling Boss Round-Tempo Cheat: every 3rd round grants +1 Pip & +20% Trap on player
+    const boss = st.enemies[0];
+    const tpl = ENEMY_TEMPLATES[st.enemyTemplateId];
+    if (tpl?.isScalingBoss && boss && boss.hp > 0 && st.round % 3 === 0) {
+      if (boss.pips.length < 7) boss.pips.push({ power: true });
+      st.player.traps.push(
+        createModifierToken(
+          'cheat_arcane_tempo_trap',
+          'Arcane Tempo Trap',
+          'Every 3rd round tempo cheat.',
+          20,
+          0,
+          'spell'
+        )
+      );
+      this.pushLog(
+        `★ BOSS CHEAT — Arcane Tempo (Round ${st.round})! ${boss.name} gains +1 Power Pip & places +20% Trap!`,
+        'cheat'
+      );
+      this.cb.onBossEvent?.('BOSS CHEAT: ARCANE TEMPO!', boss.bossPhase || 1, false, true);
+    }
+
     this.enemyTurnQueue = st.enemies
       .map((e, idx) => (e.hp > 0 ? idx : -1))
       .filter((idx) => idx >= 0);
@@ -467,158 +1093,28 @@ export class BattleEngine {
     }
 
     const deckIds = enemy.deckIds || ENEMY_TEMPLATES[st.enemyTemplateId]?.deckIds || ['ember_spark'];
-    const deckCards = deckIds
+    const playable = deckIds
       .map((id) => CARD_MAP[id])
-      .filter((c): c is SpellCardDef => Boolean(c));
-    const playable = deckCards.filter((c) => this.canAffordCard(enemy, c));
+      .filter((c): c is SpellCardDef => Boolean(c) && this.canAffordCard(enemy, c));
 
     if (playable.length === 0) {
-      st.log = `${enemy.name} gathers arcane energy...`;
+      this.pushLog(`${enemy.name} gathers arcane energy...`, 'enemy');
       this.cb.onStateChange();
       this.schedule(0.65, () => this.runNextEnemyInQueue(prog));
       return;
     }
 
-    const chosen = this.chooseEnemyAction(enemy, st.player, deckCards, playable);
-    if (!chosen) {
-      // Tactical pip-saving pass to unleash a devastating high-pip spell next turn
-      st.log = `${enemy.name} channels arcane focus, saving pips for a devastating spell...`;
-      this.cb.onStateChange();
-      this.schedule(0.65, () => this.runNextEnemyInQueue(prog));
-      return;
+    playable.sort((a, b) => b.pipCost - a.pipCost);
+    let chosen = playable[0];
+    if (enemy.hp < enemy.maxHp * 0.45) {
+      const healOrWard = playable.find((c) => c.type === 'heal' || c.type === 'ward');
+      if (healOrWard && Math.random() < 0.58) chosen = healOrWard;
+    } else if (Math.random() < 0.38 && playable.length > 1) {
+      chosen = playable[Math.floor(Math.random() * playable.length)];
     }
 
     this.spendPips(enemy, chosen.pipCost, chosen.school);
     this.resolveEnemySpell(enemyIdx, enemy, chosen, prog);
-  }
-
-  private estimateEnemyAttackDamage(
-    enemy: BattleCombatant,
-    player: BattleCombatant,
-    card: SpellCardDef
-  ): number {
-    let dmg = card.power * (1 + enemy.spellPowerPct / 100);
-    if (enemy.blades.length > 0) dmg *= 1 + enemy.blades[0] / 100;
-    if (player.traps.length > 0) dmg *= 1 + player.traps[0] / 100;
-    if (player.wards.length > 0) dmg *= 1 - player.wards[0] / 100;
-    dmg *= 1 - player.defensePct / 100;
-    return Math.max(5, Math.round(dmg));
-  }
-
-  private chooseEnemyAction(
-    enemy: BattleCombatant,
-    player: BattleCombatant,
-    deckCards: SpellCardDef[],
-    playable: SpellCardDef[]
-  ): SpellCardDef | null {
-    const hpRatio = enemy.hp / Math.max(1, enemy.maxHp);
-    const playerWard = player.wards.length > 0 ? player.wards[0] : 0;
-    const playerHasHeavyThreat = player.blades.length > 0 || player.pips.length >= 4;
-    const enemyEffectivePips = this.getEffectivePipCount(enemy, enemy.school);
-
-    // Check if there is a heavier attack in deck we can save up for soon
-    const maxDeckAttackCost = deckCards
-      .filter((c) => c.type === 'attack')
-      .reduce((mx, c) => Math.max(mx, c.pipCost), 0);
-    const waitingForBigNuke =
-      maxDeckAttackCost >= 4 &&
-      enemyEffectivePips < maxDeckAttackCost &&
-      enemyEffectivePips >= maxDeckAttackCost - 2;
-
-    let bestCard: SpellCardDef | null = null;
-    let bestScore = -999;
-
-    for (const card of playable) {
-      let score = 0;
-
-      if (card.type === 'attack') {
-        const expectedDmg = this.estimateEnemyAttackDamage(enemy, player, card);
-
-        // Immediate lethal priority
-        if (expectedDmg >= player.hp) {
-          score += 240 + expectedDmg;
-        } else {
-          score += expectedDmg * 0.95 + card.pipCost * 10;
-
-          // Punish heavily when buffed with a blade or player has a trap
-          if ((enemy.blades.length > 0 || player.traps.length > 0) && card.pipCost >= 3) {
-            score += 55 + card.pipCost * 8;
-          }
-
-          // Don't waste a huge nuke into a heavy player ward; strip it with a cheap hit or buff instead
-          if (playerWard >= 45) {
-            if (card.pipCost >= 4) {
-              score -= 75;
-            } else if (card.pipCost <= 2) {
-              score += 32;
-            }
-          }
-
-          // If saving for a high-pip nuke, discourage blowing pips on a weak 1-2 pip attack
-          if (waitingForBigNuke && card.pipCost <= 2 && playerWard < 45) {
-            score -= 48;
-          }
-        }
-      } else if (card.type === 'heal') {
-        if (hpRatio < 0.38) {
-          score += 145 + (1 - hpRatio) * 60;
-        } else if (hpRatio < 0.62) {
-          score += 85;
-        } else {
-          score -= 60; // Don't waste heal at high HP
-        }
-        if (card.bonusWard && enemy.wards.length === 0) {
-          score += 22;
-        }
-      } else if (card.type === 'ward') {
-        if (enemy.wards.length >= 2) {
-          score -= 80;
-        } else {
-          score += enemy.wards.length === 0 ? 48 : 15;
-          if (playerHasHeavyThreat) score += 45;
-          if (hpRatio < 0.55) score += 35;
-          if (card.bonusHeal && hpRatio < 0.75) score += 30;
-          if (playerWard >= 45) score += 20;
-        }
-      } else if (card.type === 'blade') {
-        if (enemy.blades.length >= 2) {
-          score -= 90;
-        } else {
-          score += enemy.blades.length === 0 ? 64 : 26;
-          if (waitingForBigNuke) score += 42;
-          if (playerWard >= 45) score += 35;
-          if (card.pipCost === 0) score += 16;
-        }
-      } else if (card.type === 'trap') {
-        if (player.traps.length >= 2) {
-          score -= 90;
-        } else {
-          score += player.traps.length === 0 ? 60 : 22;
-          if (waitingForBigNuke) score += 38;
-          if (playerWard >= 45) score += 30;
-          if (card.pipCost === 0) score += 15;
-        }
-      } else if (card.type === 'utility') {
-        score += 50;
-        if (card.grantPips && enemy.pips.length <= 4) score += 40;
-        if (card.bonusHeal && hpRatio < 0.6) score += 55;
-        if (card.bonusWard && enemy.wards.length === 0) score += 25;
-      }
-
-      // Small controlled tactical jitter so battles remain dynamic
-      score += Math.random() * 14;
-      if (score > bestScore) {
-        bestScore = score;
-        bestCard = card;
-      }
-    }
-
-    // If waiting for a big nuke and the only affordable moves are weak low-score hits, pass to bank pips
-    if (waitingForBigNuke && bestCard && bestCard.type === 'attack' && bestCard.pipCost <= 2 && bestScore < 42) {
-      return null;
-    }
-
-    return bestCard;
   }
 
   private resolveEnemySpell(
@@ -636,87 +1132,107 @@ export class BattleEngine {
 
     let finalAmount = 0;
 
+    const highTierAstral =
+      card.school === 'astral' &&
+      (card.pipCost >= 3 || card.unlockSource === 'scaling_boss' || card.unlockSource === 'final_boss');
+
     if (missed) {
-      st.log = `${caster.name}'s ${card.name} fizzled!`;
+      this.pushLog(`${caster.name}'s ${card.name} fizzled!`, 'enemy');
       this.cb.onCastVfx('enemy', card, 0, true, enemyIdx);
     } else if (card.type === 'attack') {
       const isCrit = Math.random() * 100 < caster.critChancePct;
       let dmg = card.power * (1 + caster.spellPowerPct / 100);
-      if (caster.blades.length > 0) {
-        const blade = caster.blades.shift()!;
-        dmg *= 1 + blade / 100;
+      const { consumed: usedBlades, remaining: remBlades } = consumeUniqueModifiers(caster.blades);
+      caster.blades = remBlades;
+      for (const b of usedBlades) {
+        dmg *= 1 + b.percent / 100;
       }
-      if (target.traps.length > 0) {
-        const trap = target.traps.shift()!;
-        dmg *= 1 + trap / 100;
+
+      const { consumed: usedTraps, remaining: remTraps } = consumeUniqueModifiers(target.traps);
+      target.traps = remTraps;
+      for (const t of usedTraps) {
+        dmg *= 1 + t.percent / 100;
       }
-      if (target.wards.length > 0) {
-        const ward = target.wards.shift()!;
-        dmg *= 1 - ward / 100;
+
+      const { consumed: usedWards, remaining: remWards } = consumeUniqueModifiers(target.wards);
+      target.wards = remWards;
+      for (const w of usedWards) {
+        dmg *= 1 - w.percent / 100;
       }
+
       dmg *= 1 - target.defensePct / 100;
-      if (isCrit) dmg *= 1.4;
-      finalAmount = Math.max(6, Math.round(dmg));
+      if (isCrit) dmg *= 1.35;
+      finalAmount = Math.max(5, Math.round(dmg));
       target.hp = Math.max(0, target.hp - finalAmount);
-      if (card.bonusHeal) {
-        const h = Math.round(card.bonusHeal * (1 + caster.spellPowerPct / 220));
-        caster.hp = Math.min(caster.maxHp, caster.hp + h);
-      }
-      if (card.bonusWard) {
-        caster.wards.push(card.bonusWard);
-      }
-      st.log = `${caster.name} casts ${card.name} for ${finalAmount} ${SCHOOL_INFO[card.school].name} damage!${isCrit ? ' CRITICAL!' : ''}`;
+
+      const critTag = isCrit ? ' CRITICAL!' : '';
+      const wardSummary =
+        usedWards.length > 0
+          ? ` [${usedWards.length} Ward${usedWards.length > 1 ? 's' : ''} absorbed: ${usedWards.map((w) => `-${w.percent}%`).join(', ')}]`
+          : '';
+      const trapSummary =
+        usedTraps.length > 0
+          ? ` [${usedTraps.length} Trap${usedTraps.length > 1 ? 's' : ''}]`
+          : '';
+      this.pushLog(
+        `${caster.name} casts ${card.name} for ${finalAmount} ${SCHOOL_INFO[card.school].name} damage!${critTag}${trapSummary}${wardSummary}`,
+        'enemy'
+      );
       this.cb.onPlaySfx(`spell_${card.school === 'astral' ? 'tempest' : card.school}`);
-      this.cb.onCastVfx('enemy', card, finalAmount, false, enemyIdx, isCrit);
+      this.cb.onCastVfx('enemy', card, finalAmount, false, enemyIdx, isCrit, {
+        highTierAstral,
+        stackedWards: usedWards.length,
+        stackedBlades: usedBlades.length,
+      });
     } else if (card.type === 'heal') {
-      const isCrit = Math.random() * 100 < caster.critChancePct;
-      finalAmount = Math.round(card.power * (1 + caster.spellPowerPct / 200) * (isCrit ? 1.3 : 1));
-      caster.hp = Math.min(caster.maxHp, caster.hp + finalAmount);
-      if (card.bonusWard) caster.wards.push(card.bonusWard);
-      st.log = `${caster.name} casts ${card.name}, restoring +${finalAmount} HP!${isCrit ? ' CRITICAL!' : ''}`;
-      this.cb.onPlaySfx('spell_verdant');
-      this.cb.onCastVfx('enemy', card, finalAmount, false, enemyIdx, isCrit);
-    } else if (card.type === 'ward') {
-      caster.wards.push(card.power);
-      if (card.bonusHeal) {
-        caster.hp = Math.min(caster.maxHp, caster.hp + card.bonusHeal);
+      const { consumed: usedBlades, remaining: remBlades } = consumeUniqueModifiers(caster.blades);
+      caster.blades = remBlades;
+      let healRaw = card.power * (1 + caster.spellPowerPct / 200);
+      for (const b of usedBlades) {
+        healRaw *= 1 + b.percent / 100;
       }
-      st.log = `${caster.name} raises ${card.name} (-${card.power}% next incoming hit)!`;
+      finalAmount = Math.round(healRaw);
+      caster.hp = Math.min(caster.maxHp, caster.hp + finalAmount);
+      this.pushLog(`${caster.name} casts ${card.name}, restoring +${finalAmount} HP!`, 'enemy');
+      this.cb.onPlaySfx('spell_verdant');
+      this.cb.onCastVfx('enemy', card, finalAmount, false, enemyIdx);
+    } else if (card.type === 'ward') {
+      caster.wards.push(
+        createModifierToken(card.id, card.name, card.description, card.power, card.pipCost, 'spell')
+      );
+      this.pushLog(`${caster.name} raises ${card.name} (-${card.power}% next incoming hit)!`, 'enemy');
       this.cb.onPlaySfx('shield_ward');
       this.cb.onCastVfx('enemy', card, card.power, false, enemyIdx);
     } else if (card.type === 'blade') {
-      caster.blades.push(card.power);
-      st.log = `${caster.name} weaves ${card.name} (+${card.power}% next attack)!`;
+      caster.blades.push(
+        createModifierToken(card.id, card.name, card.description, card.power, card.pipCost, 'spell')
+      );
+      this.pushLog(`${caster.name} weaves ${card.name} (+${card.power}% next attack)!`, 'enemy');
       this.cb.onPlaySfx('shield_ward');
       this.cb.onCastVfx('enemy', card, card.power, false, enemyIdx);
     } else if (card.type === 'trap') {
-      target.traps.push(card.power);
-      st.log = `${caster.name} places ${card.name} (+${card.power}% next hit on you)!`;
+      target.traps.push(
+        createModifierToken(card.id, card.name, card.description, card.power, card.pipCost, 'spell')
+      );
+      this.pushLog(`${caster.name} places ${card.name} (+${card.power}% next hit on you)!`, 'enemy');
       this.cb.onPlaySfx('card_play');
       this.cb.onCastVfx('enemy', card, card.power, false, enemyIdx);
-    } else if (card.type === 'utility') {
-      if (card.bonusHeal) {
-        const h = Math.round(card.bonusHeal * (1 + caster.spellPowerPct / 200));
-        caster.hp = Math.min(caster.maxHp, caster.hp + h);
-      }
-      if (card.bonusWard) {
-        caster.wards.push(card.bonusWard);
-      }
-      if (card.grantPips) {
-        for (let i = 0; i < card.grantPips && caster.pips.length < 7; i++) {
-          caster.pips.push(this.rollPip(Math.min(95, caster.powerPipChance + 15)));
-        }
-      }
-      st.log = `${caster.name} channels ${card.name}!`;
-      this.cb.onPlaySfx('shield_ward');
-      this.cb.onCastVfx('enemy', card, card.bonusHeal || card.bonusWard || 1, false, enemyIdx);
     }
 
     // Automatic Emergency Ward Shield when player health drops <= 25% once per battle
     if (!st.emergencyWardUsed && target.hp > 0 && target.hp / target.maxHp <= 0.25) {
       st.emergencyWardUsed = true;
-      target.wards.push(50);
-      st.log += ' ★ Emergency Aegis Ward (-50%) activated!';
+      target.wards.push(
+        createModifierToken(
+          'emergency_aegis_ward',
+          'Emergency Aegis Ward',
+          'Auto-triggered shield when HP falls below 25%.',
+          65,
+          0,
+          'emergency'
+        )
+      );
+      this.pushLog('★ Emergency Aegis Ward (-65%) auto-activated!', 'system');
       this.cb.onPlaySfx('shield_ward');
     }
 
@@ -743,7 +1259,7 @@ export class BattleEngine {
     }
     this.drawToHand(5);
     this.ensureValidTarget();
-    st.log = `Round ${st.round} — Select a Spell Card from your Grimoire!`;
+    this.pushLog(`Round ${st.round} — Select a Spell Card from your Grimoire!`, 'system');
     this.cb.onPlaySfx('card_draw');
     this.cb.onStateChange();
   }
@@ -752,7 +1268,7 @@ export class BattleEngine {
     const st = this.state;
     if (!st) return;
     const template = ENEMY_TEMPLATES[st.enemyTemplateId] || ENEMY_TEMPLATES.courtyard_golem;
-    const scaleMult = template.isScalingBoss ? 1 + ((st.scalingTier || 1) - 1) * 0.22 : 1;
+    const scaleMult = template.isScalingBoss ? 1 + ((st.scalingTier || 1) - 1) * 0.28 : 1;
 
     const xpGain = Math.round(template.xpReward * scaleMult);
     const goldGain = Math.round(template.goldReward * scaleMult);
@@ -772,9 +1288,9 @@ export class BattleEngine {
 
     // Pet Snack drop
     if (template.snackDropId) {
-      const dropChance = template.isBoss ? 0.75 : 0.35;
+      const dropChance = template.isBoss ? 1.0 : 0.72;
       if (Math.random() < dropChance) {
-        const snackCount = template.isFinalBoss ? 2 : 1;
+        const snackCount = template.isFinalBoss ? 3 : template.isScalingBoss ? 2 : 1;
         prog.petSnacks[template.snackDropId] = (prog.petSnacks[template.snackDropId] || 0) + snackCount;
         const sDef = PET_SNACK_MAP[template.snackDropId];
         lines.push(`✦ Pet Snack Loot: +${snackCount}x ${sDef.name}!`);
@@ -787,7 +1303,7 @@ export class BattleEngine {
     while (prog.pet.xp >= prog.pet.xpToNext) {
       prog.pet.xp -= prog.pet.xpToNext;
       prog.pet.level += 1;
-      prog.pet.xpToNext = Math.round(prog.pet.xpToNext * 1.65);
+      prog.pet.xpToNext = Math.round(prog.pet.xpToNext * 1.45);
       lines.push(`★ ${prog.pet.name} reached Pet Level ${prog.pet.level}! (+HP, +Spell Power, +Power Pip%)`);
     }
 
@@ -816,10 +1332,9 @@ export class BattleEngine {
       }
     }
 
-    // Gear loot drop (rarer so players grind & craft upgrades)
+    // Gear loot drop
     const unownedDrops = template.dropGearIds.filter((id) => !prog.ownedGearIds.includes(id));
-    const gearDropChance = template.isFinalBoss ? 0.65 : template.isBoss ? 0.45 : 0.2;
-    if (unownedDrops.length > 0 && Math.random() < gearDropChance) {
+    if (unownedDrops.length > 0 && (template.isBoss || Math.random() < 0.72)) {
       const dropId = unownedDrops[Math.floor(Math.random() * unownedDrops.length)];
       prog.ownedGearIds.push(dropId);
       const gear = GEAR_MAP[dropId];
@@ -833,7 +1348,7 @@ export class BattleEngine {
     while (prog.xp >= prog.xpToNext) {
       prog.xp -= prog.xpToNext;
       prog.level += 1;
-      prog.xpToNext = Math.round(prog.xpToNext * 1.65);
+      prog.xpToNext = Math.round(prog.xpToNext * 1.45);
       leveledUp = true;
 
       for (const c of SPELL_CARDS) {
@@ -850,8 +1365,28 @@ export class BattleEngine {
       lines.push(`★ LEVEL UP! You are now Level ${prog.level} (Max HP ${updatedStats.maxHp})!`);
       this.cb.onPlaySfx('level_up');
     } else {
-      prog.hp = Math.min(updatedStats.maxHp, prog.hp + Math.round(updatedStats.maxHp * 0.1));
+      prog.hp = Math.min(updatedStats.maxHp, prog.hp + Math.round(updatedStats.maxHp * 0.25));
       this.cb.onPlaySfx('quest_complete');
+    }
+
+    // Tick down active mana buff durations
+    if (Array.isArray(prog.activeBuffs) && prog.activeBuffs.length > 0) {
+      for (const b of prog.activeBuffs) b.battlesRemaining -= 1;
+      const expired = prog.activeBuffs.filter((b) => b.battlesRemaining <= 0);
+      prog.activeBuffs = prog.activeBuffs.filter((b) => b.battlesRemaining > 0);
+      for (const ex of expired) {
+        lines.push(`Mana Buff expired: ${ex.label}`);
+      }
+    }
+
+    // Daily Bounty Board progress
+    const completedBounties: string[] = [
+      ...advanceDailyBounties(prog, 'defeat_any', 'any_enemy'),
+      ...advanceDailyBounties(prog, 'defeat_enemy', template.id),
+      ...(template.isScalingBoss ? advanceDailyBounties(prog, 'defeat_scaling_boss', template.id) : []),
+    ];
+    for (const bt of new Set(completedBounties)) {
+      lines.push(`★ Daily Bounty Ready to Claim at Hub Board: ${bt}!`);
     }
 
     // Quest progress

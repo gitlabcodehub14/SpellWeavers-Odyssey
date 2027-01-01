@@ -1,12 +1,17 @@
 import {
+  ActiveBuffState,
   BattleState,
   GearSlot,
   HatStyle,
+  HerbId,
   MinigameId,
+  ModifierToken,
   MountId,
   PetSnackId,
   PlayerProgression,
+  PotionId,
   RealmId,
+  RemotePlayerState,
   SchoolId,
   WeaponStyle,
   WizardCustomization,
@@ -14,14 +19,21 @@ import {
 import {
   CARD_MAP,
   computePlayerStats,
+  DAILY_BOUNTY_MAP,
+  DAILY_TRIAD_BONUS,
+  ensureCurrentDailyBounties,
   GEAR_ITEMS,
   GEAR_MAP,
   getCardUnlockLabel,
   HAIR_COLORS,
+  HERB_DEFS,
+  HERB_MAP,
   MOUNT_DEFS,
   MOUNT_MAP,
   PET_SNACK_MAP,
   PET_SNACKS,
+  POTION_MAP,
+  POTION_RECIPES,
   QUEST_DEFS,
   REALM_CONFIGS,
   RealmNpcDef,
@@ -30,9 +42,11 @@ import {
   SKIN_TONES,
   SPELL_CARDS,
 } from './data';
+import { computeCardPreview, consumeUniqueModifiers } from './battle';
 import { MinigameResult, PET_MINIGAMES, PetMinigameRunner } from './petMinigames';
+import type { RemotePlayerLabelData } from './world';
 
-export type GrimoireTab = 'gear' | 'deck' | 'mounts' | 'pet' | 'quests';
+export type GrimoireTab = 'gear' | 'deck' | 'mounts' | 'pet' | 'quests' | 'alchemy';
 
 export interface UICallbacks {
   onCustomizeChange: (custom: WizardCustomization) => void;
@@ -54,11 +68,20 @@ export interface UICallbacks {
   onBuyPetSnack: (snackId: PetSnackId) => void;
   onFeedPetSnack: (snackId: PetSnackId, result?: MinigameResult) => void;
   onOpenPetPavilion: () => void;
+  onBrewPotion: (potionId: PotionId) => void;
+  onUsePotionExplore: (potionId: PotionId) => void;
+  onUsePotionBattle: (potionId: PotionId) => void;
+  onClaimBounty: (bountyId: string) => void;
+  onClaimDailyTriadBonus: () => void;
+  onOpenAlchemyStation: () => void;
+  onOpenBountyBoard: () => void;
+  onCloudAuthClick: () => void;
   onPlaySfx: (key: string) => void;
   onToggleMute: () => void;
   onInteractClick: () => void;
   onModalToggle: (open: boolean, tab?: GrimoireTab) => void;
   onChangeSchool: (school: SchoolId) => void;
+  onInspectRemotePlayer: (uid: string) => void;
 }
 
 const REALM_BADGE_COLORS: Record<RealmId, string> = {
@@ -77,8 +100,13 @@ export class GameUI {
   private deckSchoolFilter: 'all' | SchoolId = 'all';
   private deckLockFilter: 'all' | 'unlocked' | 'locked' = 'all';
   private activeMinigame: PetMinigameRunner | null = null;
-  private lastInteractLabel: string | null = null;
   public modalOpen = false;
+  private statsTooltipOpen = false;
+  private openEnemyTooltipIndex: number | null = null;
+  private battleLogExpanded = false;
+  private lastBattleState: BattleState | null = null;
+  private lastBattleProg: PlayerProgression | null = null;
+  private remoteLabelNodes = new Map<string, HTMLElement>();
 
   // DOM references
   private loadingGate = document.getElementById('loading-gate')!;
@@ -91,6 +119,12 @@ export class GameUI {
   private interactPrompt = document.getElementById('interact-prompt')!;
   private interactLabel = document.getElementById('interact-label')!;
   private floatingNumbers = document.getElementById('floating-numbers')!;
+  private remoteLabelsLayer = document.getElementById('remote-player-labels')!;
+  private batPlayerNameEl = document.getElementById('bat-player-name')!;
+  private batStatsTooltipEl = document.getElementById('bat-stats-tooltip')!;
+  private batRoundPillEl = document.getElementById('bat-round-pill')!;
+  private batLogHistoryEl = document.getElementById('bat-log-history')!;
+  private batLogToggleBtn = document.getElementById('btn-bat-log-toggle')!;
 
   private modalBackdrop = document.getElementById('modal-backdrop')!;
   private modalTitle = document.getElementById('modal-title')!;
@@ -149,12 +183,83 @@ export class GameUI {
       this.cb.onModalToggle(true, 'deck');
     });
 
+    document.getElementById('btn-open-alchemy')!.addEventListener('click', () => {
+      this.cb.onOpenAlchemyStation();
+    });
+
+    document.getElementById('btn-open-bounties')!.addEventListener('click', () => {
+      this.cb.onOpenBountyBoard();
+    });
+
+    document.getElementById('btn-cloud-auth')!.addEventListener('click', () => {
+      this.cb.onCloudAuthClick();
+    });
+
+    document.getElementById('btn-title-cloud-signin')!.addEventListener('click', () => {
+      this.cb.onCloudAuthClick();
+    });
+
     document.getElementById('btn-toggle-mute')!.addEventListener('click', () => this.cb.onToggleMute());
     document.getElementById('btn-battle-mute')!.addEventListener('click', () => this.cb.onToggleMute());
     document.getElementById('btn-battle-pass')!.addEventListener('click', () => this.cb.onPassTurn());
     document.getElementById('btn-battle-flee')!.addEventListener('click', () => this.cb.onRetreatBattle());
     this.interactPrompt.addEventListener('click', () => this.cb.onInteractClick());
     document.getElementById('btn-modal-close')!.addEventListener('click', () => this.closeModal());
+
+    const toggleStatsTooltip = (e?: Event) => {
+      e?.stopPropagation();
+      if (!this.lastBattleState) return;
+      if (!this.statsTooltipOpen) {
+        this.openEnemyTooltipIndex = null;
+        this.syncEnemyTooltipDom();
+      }
+      this.setStatsTooltipOpen(!this.statsTooltipOpen);
+    };
+    this.batPlayerNameEl.addEventListener('click', toggleStatsTooltip);
+    this.batPlayerNameEl.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        toggleStatsTooltip(e);
+      }
+    });
+    this.batLogToggleBtn.addEventListener('click', () => {
+      this.battleLogExpanded = !this.battleLogExpanded;
+      this.batLogHistoryEl.classList.toggle('expanded', this.battleLogExpanded);
+      this.batLogToggleBtn.textContent = this.battleLogExpanded ? 'Compact ▴' : 'History ▾';
+      this.batLogHistoryEl.scrollTop = this.batLogHistoryEl.scrollHeight;
+    });
+    document.addEventListener('click', (e) => {
+      const target = e.target as Node | null;
+      if (this.statsTooltipOpen) {
+        if (
+          !target ||
+          (!this.batPlayerNameEl.contains(target) && !this.batStatsTooltipEl.contains(target))
+        ) {
+          this.setStatsTooltipOpen(false);
+        }
+      }
+      if (this.openEnemyTooltipIndex !== null) {
+        const enemyTooltipEl = document.getElementById('bat-enemy-tooltip');
+        const clickedEnemyTrigger =
+          target instanceof Element && Boolean(target.closest('.enemy-name-btn'));
+        if (
+          !clickedEnemyTrigger &&
+          (!target || !enemyTooltipEl || !enemyTooltipEl.contains(target))
+        ) {
+          this.openEnemyTooltipIndex = null;
+          this.syncEnemyTooltipDom();
+        }
+      }
+    });
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        if (this.statsTooltipOpen) this.setStatsTooltipOpen(false);
+        if (this.openEnemyTooltipIndex !== null) {
+          this.openEnemyTooltipIndex = null;
+          this.syncEnemyTooltipDom();
+        }
+      }
+    });
   }
 
   private initCreatorUI(): void {
@@ -308,11 +413,21 @@ export class GameUI {
     this.titleScreen.classList.toggle('hidden', screen !== 'title');
     this.exploreHud.classList.toggle('hidden', screen !== 'playing');
     this.battleHud.classList.toggle('hidden', screen !== 'battle');
+    if (screen !== 'battle') {
+      this.setStatsTooltipOpen(false);
+      this.openEnemyTooltipIndex = null;
+      this.battleLogExpanded = false;
+      this.batLogHistoryEl.classList.remove('expanded');
+      this.batLogToggleBtn.textContent = 'History ▾';
+      this.lastBattleState = null;
+      this.lastBattleProg = null;
+    }
     if (screen !== 'playing') {
-      this.lastInteractLabel = null;
       this.interactPrompt.classList.add('hidden');
       this.toastBanner.classList.remove('show');
       this.toastBanner.textContent = '';
+      this.remoteLabelsLayer.innerHTML = '';
+      this.remoteLabelNodes.clear();
       if (this.toastTimeout !== null) {
         window.clearTimeout(this.toastTimeout);
         this.toastTimeout = null;
@@ -325,6 +440,113 @@ export class GameUI {
     const txt = muted ? 'Audio: Off' : 'Audio: On';
     document.getElementById('btn-toggle-mute')!.textContent = txt;
     document.getElementById('btn-battle-mute')!.textContent = txt;
+  }
+
+  public setCloudAuthStatus(user: { displayName: string | null } | null, onlineCount: number): void {
+    const hudBtn = document.getElementById('btn-cloud-auth');
+    const titleBtn = document.getElementById('btn-title-cloud-signin');
+    if (user) {
+      const label = onlineCount > 0 ? `Online (${onlineCount + 1})` : 'Cloud Online';
+      if (hudBtn) {
+        hudBtn.textContent = label;
+        hudBtn.classList.add('btn-cloud-online');
+        hudBtn.title = `Signed in as ${user.displayName || 'Spellweaver'} — Click to sign out`;
+      }
+      if (titleBtn) {
+        titleBtn.textContent = `Signed in: ${user.displayName || 'Wizard'} (Sign Out)`;
+        titleBtn.classList.add('btn-cloud-online');
+      }
+    } else {
+      if (hudBtn) {
+        hudBtn.textContent = 'Cloud Sign In';
+        hudBtn.classList.remove('btn-cloud-online');
+        hudBtn.title = 'Sign in with Google for Cloud Saves & Live Multiplayer';
+      }
+      if (titleBtn) {
+        titleBtn.textContent = 'Sign In with Google (Cloud & Co-op)';
+        titleBtn.classList.remove('btn-cloud-online');
+      }
+    }
+  }
+
+  public updateRemoteLabels(labels: RemotePlayerLabelData[]): void {
+    const activeUids = new Set(labels.map((l) => l.uid));
+    for (const [uid, el] of this.remoteLabelNodes.entries()) {
+      if (!activeUids.has(uid)) {
+        el.remove();
+        this.remoteLabelNodes.delete(uid);
+      }
+    }
+    if (labels.length === 0) return;
+
+    const esc = (s: string) =>
+      s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+
+    for (const l of labels) {
+      let node = this.remoteLabelNodes.get(l.uid);
+      if (!node) {
+        node = document.createElement('div');
+        node.className = 'remote-label';
+        node.dataset.uid = l.uid;
+        node.innerHTML = `
+          <div class="remote-spell-pop hidden"></div>
+          <div class="remote-duel-badge hidden">
+            <span data-duel-title></span>
+            <div class="remote-hp-track"><div class="remote-hp-fill" data-php></div></div>
+            <div class="remote-hp-track" data-ehp-wrap><div class="remote-hp-fill enemy" data-ehp></div></div>
+          </div>
+          <button type="button" class="remote-nameplate" title="Click to inspect wizard gear, level, and deck">
+            <span data-dot>●</span>
+            <span data-name></span>
+            <span data-lvl style="color:var(--gold); font-size:11px;"></span>
+            <span class="remote-inspect-cue">🔍</span>
+          </button>
+        `;
+        const btn = node.querySelector('.remote-nameplate') as HTMLButtonElement;
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          this.cb.onInspectRemotePlayer(l.uid);
+        });
+        this.remoteLabelsLayer.appendChild(node);
+        this.remoteLabelNodes.set(l.uid, node);
+      }
+
+      node.style.left = `${l.x.toFixed(1)}px`;
+      node.style.top = `${l.y.toFixed(1)}px`;
+
+      const spellEl = node.querySelector('.remote-spell-pop') as HTMLElement;
+      if (l.showSpell && l.lastSpellName) {
+        spellEl.classList.remove('hidden');
+        spellEl.style.color = l.lastSpellColor;
+        spellEl.textContent = `✦ ${l.lastSpellName}`;
+      } else {
+        spellEl.classList.add('hidden');
+      }
+
+      const duelEl = node.querySelector('.remote-duel-badge') as HTMLElement;
+      if (l.inBattle) {
+        duelEl.classList.remove('hidden');
+        const pPct = Math.max(0, Math.min(100, Math.round((l.hp / l.maxHp) * 100)));
+        const ePct = l.enemyMaxHp > 0 ? Math.max(0, Math.min(100, Math.round((l.enemyHp / l.enemyMaxHp) * 100))) : 0;
+        (duelEl.querySelector('[data-duel-title]') as HTMLElement).textContent = `⚔ Dueling ${l.enemyName || 'Foe'}`;
+        (duelEl.querySelector('[data-php]') as HTMLElement).style.width = `${pPct}%`;
+        const eWrap = duelEl.querySelector('[data-ehp-wrap]') as HTMLElement;
+        if (l.enemyMaxHp > 0) {
+          eWrap.classList.remove('hidden');
+          (duelEl.querySelector('[data-ehp]') as HTMLElement).style.width = `${ePct}%`;
+        } else {
+          eWrap.classList.add('hidden');
+        }
+      } else {
+        duelEl.classList.add('hidden');
+      }
+
+      const plate = node.querySelector('.remote-nameplate') as HTMLElement;
+      plate.style.borderColor = l.schoolColor;
+      (plate.querySelector('[data-dot]') as HTMLElement).style.color = l.schoolColor;
+      (plate.querySelector('[data-name]') as HTMLElement).innerHTML = esc(l.name);
+      (plate.querySelector('[data-lvl]') as HTMLElement).textContent = `Lv.${l.level}`;
+    }
   }
 
   public updateLowHealthPulse(hp: number, maxHp: number, active: boolean): void {
@@ -351,8 +573,6 @@ export class GameUI {
   }
 
   public setInteractPrompt(label: string | null): void {
-    if (label === this.lastInteractLabel) return;
-    this.lastInteractLabel = label;
     if (!label) {
       this.interactPrompt.classList.add('hidden');
     } else {
@@ -361,18 +581,177 @@ export class GameUI {
     }
   }
 
-  public spawnFloatingNumber(x: number, y: number, text: string, color: string): void {
-    while (this.floatingNumbers.children.length >= 16) {
-      this.floatingNumbers.firstElementChild?.remove();
-    }
+  public spawnFloatingNumber(
+    x: number,
+    y: number,
+    text: string,
+    color: string,
+    options?: { isCrit?: boolean; isHighAstral?: boolean }
+  ): void {
     const el = document.createElement('div');
-    el.className = 'float-num';
+    const classes = ['float-num'];
+    if (options?.isCrit) classes.push('crit-bounce');
+    if (options?.isHighAstral) classes.push('astral-flare');
+    el.className = classes.join(' ');
     el.textContent = text;
     el.style.left = `${x}px`;
     el.style.top = `${y}px`;
     el.style.color = color;
     this.floatingNumbers.appendChild(el);
-    window.setTimeout(() => el.remove(), 1150);
+    const duration = options?.isHighAstral ? 1600 : options?.isCrit ? 1320 : 1150;
+    window.setTimeout(() => el.remove(), duration);
+  }
+
+  private setStatsTooltipOpen(open: boolean): void {
+    this.statsTooltipOpen = open;
+    this.batPlayerNameEl.classList.toggle('tooltip-open', open);
+    this.batPlayerNameEl.setAttribute('aria-expanded', open ? 'true' : 'false');
+    if (!open || !this.lastBattleState) {
+      this.batStatsTooltipEl.classList.add('hidden');
+      return;
+    }
+    this.renderPlayerStatsTooltip(this.lastBattleState, this.lastBattleProg);
+    this.batStatsTooltipEl.classList.remove('hidden');
+  }
+
+  private renderPlayerStatsTooltip(battle: BattleState, prog: PlayerProgression | null): void {
+    const esc = (s: string) =>
+      s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+
+    const player = battle.player;
+    const school = SCHOOL_INFO[player.school];
+
+    // Live Spell Power breakdown matching computePlayerStats()
+    const levelSpellPower = prog ? (prog.level - 1) * 5 : 0;
+    const levelPowerPip = prog ? (prog.level - 1) * 5 : 0;
+    const slots: GearSlot[] = ['hat', 'robe', 'boots', 'staff', 'tome'];
+    let gearSpellPower = 0;
+    let gearPowerPip = 0;
+    let gearDefense = 0;
+    let gearPiecesCount = 0;
+    const gearContribLabels: string[] = [];
+    if (prog) {
+      for (const slot of slots) {
+        const item = GEAR_MAP[prog.equipped[slot]];
+        if (!item) continue;
+        gearPiecesCount += 1;
+        gearSpellPower += item.bonusSpellPower;
+        gearPowerPip += item.bonusPowerPip;
+        gearDefense += item.bonusDefense;
+        if (item.bonusSpellPower > 0) {
+          gearContribLabels.push(`${item.name} (+${item.bonusSpellPower}%)`);
+        }
+      }
+    }
+
+    const petLevelPower = prog ? prog.pet.level * 3 : 0;
+    const petStatPower = prog ? (prog.pet.stats?.power || 0) * 1 : 0;
+    const petTotalPower = petLevelPower + petStatPower;
+
+    let buffSpellPower = 0;
+    let buffCrit = 0;
+    let buffDefense = 0;
+    let buffPowerPip = 0;
+    if (prog && Array.isArray(prog.activeBuffs)) {
+      for (const buff of prog.activeBuffs) {
+        if (buff.battlesRemaining > 0) {
+          buffSpellPower += buff.spellPowerPct || 0;
+          buffPowerPip += buff.powerPipPct || 0;
+          buffCrit += buff.critPct || 0;
+          buffDefense += buff.defensePct || 0;
+        }
+      }
+    }
+
+    const totalSpellPower = player.spellPowerPct;
+    const atkCoeff = 1 + totalSpellPower / 100;
+    const healCoeff = 1 + totalSpellPower / 200;
+    const drainCoeff = 1 + totalSpellPower / 220;
+
+    // Active unique blades & wards (mirrors consumeUniqueModifiers in battle.ts)
+    const { consumed: uniqueBlades, remaining: dupBlades } = consumeUniqueModifiers(player.blades);
+    const bladeMult = uniqueBlades.reduce((acc, b) => acc * (1 + b.percent / 100), 1);
+    const effectiveAtkMult = atkCoeff * bladeMult;
+
+    const { consumed: uniqueWards, remaining: dupWards } = consumeUniqueModifiers(player.wards);
+    const wardDamageThrough = uniqueWards.reduce((acc, w) => acc * (1 - w.percent / 100), 1);
+    const wardReductionPct = Math.round((1 - wardDamageThrough) * 100);
+
+    const computed = prog ? computePlayerStats(prog) : null;
+    const powerPipChance = computed ? computed.powerPipChance : player.powerPipChance;
+    const critChancePct = computed ? computed.critChancePct : player.critChancePct;
+    const defensePct = computed ? computed.defensePct : player.defensePct;
+
+    const gearHint =
+      gearContribLabels.length > 0
+        ? `<div class="st-note">${gearContribLabels.map(esc).join(' · ')}</div>`
+        : gearPiecesCount === 0
+          ? `<div class="st-note">No gear equipped</div>`
+          : '';
+
+    const bladeNote =
+      uniqueBlades.length > 0
+        ? `<div class="st-row"><span class="st-row-label">Stacked Blades (${uniqueBlades.length} unique)</span><span class="st-row-val gold">&times;${bladeMult.toFixed(2)}</span></div>
+           <div class="st-row total"><span class="st-row-label">Next Attack Total</span><span class="st-row-val astral">&times;${effectiveAtkMult.toFixed(2)}</span></div>
+           ${dupBlades.length > 0 ? `<div class="st-note">${dupBlades.length} duplicate blade${dupBlades.length > 1 ? 's' : ''} held for next cast</div>` : ''}`
+        : `<div class="st-row"><span class="st-row-label">Active Blades</span><span class="st-row-val">&times;1.00</span></div>`;
+
+    const wardRow =
+      uniqueWards.length > 0
+        ? `<div class="st-row"><span class="st-row-label">Stacked Wards (${uniqueWards.length} unique)</span><span class="st-row-val frost">-${wardReductionPct}% incoming</span></div>
+           ${dupWards.length > 0 ? `<div class="st-note">${dupWards.length} duplicate ward${dupWards.length > 1 ? 's' : ''} saved for next hit</div>` : ''}`
+        : '';
+
+    this.batStatsTooltipEl.innerHTML = `
+      <div class="st-head">
+        <span class="st-title">${esc(player.name)} · Mastery</span>
+        <button id="btn-close-stats-tooltip" class="st-close" type="button" aria-label="Close breakdown">&times;</button>
+      </div>
+      <div class="st-section">
+        <div class="st-section-label">Elemental Mastery</div>
+        <div class="st-row">
+          <span class="st-row-label">Attuned School</span>
+          <span class="st-school-chip" style="color:${school.color}">● ${esc(school.name)}</span>
+        </div>
+        <div class="st-row">
+          <span class="st-row-label">Power Pip Affinity</span>
+          <span class="st-row-val gold">${powerPipChance}% (2&times; Pips)</span>
+        </div>
+        <div class="st-note">${esc(school.motto)}. Power Pips count as 2 pips for ${esc(school.name)} spells.</div>
+        ${prog && (levelPowerPip > 0 || gearPowerPip > 0 || buffPowerPip > 0) ? `<div class="st-note">Pip sources: Base 32% · Lv +${levelPowerPip}% · Gear +${gearPowerPip}% · Pet +${prog.pet.level * 3 + (prog.pet.stats?.pip || 0)}%${buffPowerPip > 0 ? ` · Buff +${buffPowerPip}%` : ''}</div>` : ''}
+      </div>
+      <div class="st-section">
+        <div class="st-section-label">Spell Power Breakdown</div>
+        ${prog ? `
+          <div class="st-row"><span class="st-row-label">Wizard Lv. ${prog.level}</span><span class="st-row-val">+${levelSpellPower}%</span></div>
+          <div class="st-row"><span class="st-row-label">Equipped Gear (${gearPiecesCount}/5)</span><span class="st-row-val">+${gearSpellPower}%</span></div>
+          ${gearHint}
+          <div class="st-row"><span class="st-row-label">${esc(prog.pet.name)} Lv.${prog.pet.level}</span><span class="st-row-val">+${petTotalPower}%</span></div>
+          ${petStatPower > 0 ? `<div class="st-note">Pet passive +${petLevelPower}% · Trained Power +${petStatPower}%</div>` : ''}
+          ${buffSpellPower > 0 ? `<div class="st-row"><span class="st-row-label">Alchemy Buffs</span><span class="st-row-val good">+${buffSpellPower}%</span></div>` : ''}
+        ` : ''}
+        <div class="st-row total"><span class="st-row-label">Total Spell Power</span><span class="st-row-val gold">+${totalSpellPower}%</span></div>
+      </div>
+      <div class="st-section">
+        <div class="st-section-label">Spell Power Coefficients</div>
+        <div class="st-row"><span class="st-row-label">Attack Scaling (1 + Pwr/100)</span><span class="st-row-val gold">&times;${atkCoeff.toFixed(2)}</span></div>
+        <div class="st-row"><span class="st-row-label">Heal Scaling (1 + Pwr/200)</span><span class="st-row-val good">&times;${healCoeff.toFixed(2)}</span></div>
+        <div class="st-row"><span class="st-row-label">Drain Heal (1 + Pwr/220)</span><span class="st-row-val good">&times;${drainCoeff.toFixed(2)}</span></div>
+        ${bladeNote}
+        <div class="st-row"><span class="st-row-label">Critical Bonus</span><span class="st-row-val astral">&times;1.45 Atk · &times;1.35 Heal</span></div>
+      </div>
+      <div class="st-section">
+        <div class="st-section-label">Combat Totals</div>
+        <div class="st-row"><span class="st-row-label">Critical Chance (max 75%)</span><span class="st-row-val astral">${critChancePct}%${buffCrit > 0 ? ` (+${buffCrit}% buff)` : ''}</span></div>
+        <div class="st-row"><span class="st-row-label">Defense / Resist (max 60%)</span><span class="st-row-val frost">${defensePct}%${gearDefense > 0 || buffDefense > 0 ? ` (Gear +${gearDefense}%${buffDefense > 0 ? `, Buff +${buffDefense}%` : ''})` : ''}</span></div>
+        ${wardRow}
+      </div>
+    `;
+
+    this.batStatsTooltipEl.querySelector('#btn-close-stats-tooltip')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.setStatsTooltipOpen(false);
+    });
   }
 
   public updateExploreHud(
@@ -396,6 +775,7 @@ export class GameUI {
     document.getElementById('hud-gold')!.textContent = `Gold: ${prog.gold}`;
     document.getElementById('hud-essence')!.textContent = `Essence: ${prog.essence}`;
     document.getElementById('hud-pet')!.textContent = `${prog.pet.name} Lv.${prog.pet.level}`;
+    this.renderBuffPills(document.getElementById('hud-buffs'), prog.activeBuffs || []);
 
     document.getElementById('hud-realm-name')!.textContent = realm.name;
     document.getElementById('hud-realm-sub')!.textContent = realm.subtitle;
@@ -459,10 +839,14 @@ export class GameUI {
 
   public updateBattleHud(
     battle: BattleState,
-    canAfford: (cardId: string) => boolean
+    canAfford: (cardId: string) => boolean,
+    prog?: PlayerProgression
   ): void {
+    this.lastBattleState = battle;
+    this.lastBattleProg = prog || null;
+
     // Player panel
-    document.getElementById('bat-player-name')!.textContent = battle.player.name;
+    this.batPlayerNameEl.textContent = battle.player.name;
     const pSchool = SCHOOL_INFO[battle.player.school];
     const pSchoolEl = document.getElementById('bat-player-school')!;
     pSchoolEl.textContent = pSchool.name;
@@ -472,51 +856,53 @@ export class GameUI {
     (document.getElementById('bat-player-hp-bar') as HTMLElement).style.width = `${Math.max(0, (battle.player.hp / battle.player.maxHp) * 100)}%`;
     this.renderPips(document.getElementById('bat-player-pips')!, battle.player.pips);
     this.renderTags(document.getElementById('bat-player-tags')!, battle.player.blades, battle.player.wards, battle.player.traps);
+    this.renderBuffPills(document.getElementById('bat-buffs'), prog?.activeBuffs || []);
+    if (this.statsTooltipOpen) {
+      this.renderPlayerStatsTooltip(battle, this.lastBattleProg);
+    }
+
+    // Battle potions bar
+    const potBar = document.getElementById('bat-potions');
+    if (potBar) {
+      potBar.innerHTML = '';
+      if (prog) {
+        for (const recipe of POTION_RECIPES) {
+          const qty = prog.potions?.[recipe.id] || 0;
+          if (qty <= 0) continue;
+          const btn = document.createElement('button');
+          btn.className = 'btn btn-sm potion-btn';
+          btn.disabled = battle.turn !== 'player';
+          btn.title = recipe.description;
+          btn.textContent = `${recipe.name.split(' ')[0]} x${qty}`;
+          btn.onclick = () => this.cb.onUsePotionBattle(recipe.id);
+          potBar.appendChild(btn);
+        }
+      }
+    }
 
     // Multi-Enemy Panels
-    const enemiesWrap = document.getElementById('bat-enemies-wrap')!;
-    enemiesWrap.innerHTML = '';
-    battle.enemies.forEach((enemy, idx) => {
-      const eSchool = SCHOOL_INFO[enemy.school];
-      const alive = enemy.hp > 0;
-      const isTargeted = battle.selectedTargetIndex === idx && alive;
-      const box = document.createElement('div');
-      box.className = `grimoire-panel combatant-box ${battle.enemies.length > 1 ? 'enemy-targetable' : ''} ${isTargeted ? 'targeted' : ''} ${!alive ? 'defeated' : ''}`;
-      if (alive && battle.enemies.length > 1) {
-        box.title = 'Click to target this foe';
-        box.onclick = () => this.cb.onSelectBattleTarget(idx);
-      }
+    this.syncEnemyPanels(battle);
 
-      const hpPct = Math.max(0, (enemy.hp / enemy.maxHp) * 100);
-      box.innerHTML = `
-        <div class="status-header">
-          <span class="wizard-name" style="font-size:${battle.enemies.length > 1 ? '15px' : '18px'}">${enemy.name}</span>
-          <span class="level-pill" style="color:${eSchool.color}">${eSchool.name}</span>
-        </div>
-        ${battle.enemies.length > 1 ? `<div style="display:flex; justify-content:space-between; align-items:center;">
-          <span style="font-size:11px; color:var(--text-muted);">${enemy.isMinion ? 'Minion' : 'Boss'}</span>
-          ${isTargeted ? '<span class="target-badge">Target</span>' : !alive ? '<span class="target-badge" style="border-color:#94a3b8;color:#94a3b8;">Defeated</span>' : '<span style="font-size:11px;color:var(--text-muted);">Tap to target</span>'}
-        </div>` : ''}
-        <div class="bar-wrap">
-          <div class="bar-label"><span>HP</span><span>${enemy.hp} / ${enemy.maxHp}</span></div>
-          <div class="bar-track"><div class="bar-fill hp-fill" style="width:${hpPct}%"></div></div>
-        </div>
-        <div class="pip-row" data-pips></div>
-        <div class="status-tags" data-tags></div>
-      `;
-      this.renderPips(box.querySelector('[data-pips]') as HTMLElement, enemy.pips);
-      this.renderTags(box.querySelector('[data-tags]') as HTMLElement, enemy.blades, enemy.wards, enemy.traps);
-      enemiesWrap.appendChild(box);
-    });
-
-    // Log
+    // Log & Scrollable History
+    this.batRoundPillEl.textContent = `R${battle.round}`;
     document.getElementById('bat-log')!.textContent = battle.log;
+    const escLog = (s: string) =>
+      s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    const hist = battle.logHistory || [];
+    this.batLogHistoryEl.innerHTML = hist
+      .map(
+        (entry) =>
+          `<div class="log-entry ${entry.kind}"><span class="log-entry-round">[R${entry.round}]</span><span>${escLog(entry.text)}</span></div>`
+      )
+      .join('');
+    this.batLogHistoryEl.scrollTop = this.batLogHistoryEl.scrollHeight;
+    this.batLogToggleBtn.textContent = `${this.battleLogExpanded ? 'Compact ▴' : `Log (${hist.length}) ▾`}`;
 
     // Pass button
     const passBtn = document.getElementById('btn-battle-pass') as HTMLButtonElement;
     passBtn.disabled = battle.turn !== 'player';
 
-    // Hand cards
+    // Hand cards with live damage / heal / modifier previews
     const handEl = document.getElementById('bat-card-hand')!;
     handEl.innerHTML = '';
     battle.hand.forEach((cardId, idx) => {
@@ -524,6 +910,7 @@ export class GameUI {
       if (!card) return;
       const affordable = battle.turn === 'player' && canAfford(cardId);
       const sInfo = SCHOOL_INFO[card.school];
+      const preview = computeCardPreview(battle, card);
 
       const btn = document.createElement('button');
       btn.className = `spell-card ${affordable ? '' : 'disabled'}`;
@@ -535,6 +922,10 @@ export class GameUI {
           <span class="card-school" style="color:${sInfo.color}">${sInfo.name}</span>
         </div>
         <div class="card-title">${card.name} ${card.aoe ? '<span class="aoe-badge">ALL</span>' : ''}</div>
+        <div class="card-preview-badge ${preview.willQueueDuplicate ? 'queued' : ''}">
+          <span class="card-preview-main" style="color:${preview.color}">${preview.primaryText}</span>
+          <span class="card-preview-sub" title="${preview.secondaryText}">${preview.secondaryText}</span>
+        </div>
         <div class="card-desc">${card.description}</div>
         <div class="card-meta">
           <span>${card.type.toUpperCase()}</span>
@@ -544,6 +935,146 @@ export class GameUI {
       btn.onclick = () => this.cb.onPlayCard(idx);
       handEl.appendChild(btn);
     });
+  }
+
+  private syncEnemyTooltipDom(): void {
+    if (!this.lastBattleState) return;
+    this.syncEnemyPanels(this.lastBattleState);
+  }
+
+  private syncEnemyPanels(battle: BattleState): void {
+    const enemiesWrap = document.getElementById('bat-enemies-wrap')!;
+    enemiesWrap.innerHTML = '';
+    const esc = (s: string) =>
+      s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+
+    battle.enemies.forEach((enemy, idx) => {
+      const eSchool = SCHOOL_INFO[enemy.school];
+      const alive = enemy.hp > 0;
+      const isTargeted = battle.selectedTargetIndex === idx && alive;
+      const isTooltipOpen = this.openEnemyTooltipIndex === idx;
+      const box = document.createElement('div');
+      box.className = `grimoire-panel combatant-box enemy-battle-box ${battle.enemies.length > 1 ? 'enemy-targetable' : ''} ${isTargeted ? 'targeted' : ''} ${!alive ? 'defeated' : ''}`;
+      if (alive && battle.enemies.length > 1) {
+        box.title = 'Click to target this foe';
+        box.onclick = () => this.cb.onSelectBattleTarget(idx);
+      }
+
+      const hpPct = Math.max(0, (enemy.hp / enemy.maxHp) * 100);
+      const phaseBadge = enemy.bossPhase
+        ? `<span class="phase-pill ${enemy.bossPhase >= 3 ? 'phase-3' : ''}">Phase ${enemy.bossPhase}/${enemy.bossMaxPhase || 3}</span>`
+        : '';
+
+      box.innerHTML = `
+        <div class="status-header">
+          <span class="wizard-name enemy-name-btn ${isTooltipOpen ? 'tooltip-open' : ''}" role="button" tabindex="0" aria-expanded="${isTooltipOpen ? 'true' : 'false'}" title="Click for enemy stats &amp; stacked modifiers" style="font-size:${battle.enemies.length > 1 ? '15px' : '18px'}">${esc(enemy.name)}</span>
+          <span class="level-pill" style="color:${eSchool.color}">${eSchool.name}</span>
+        </div>
+        ${battle.enemies.length > 1 || phaseBadge ? `<div style="display:flex; justify-content:space-between; align-items:center; gap:6px;">
+          ${phaseBadge || `<span style="font-size:11px; color:var(--text-muted);">${enemy.isMinion ? 'Minion' : 'Boss'}</span>`}
+          ${battle.enemies.length > 1 ? (isTargeted ? '<span class="target-badge">Target</span>' : !alive ? '<span class="target-badge" style="border-color:#94a3b8;color:#94a3b8;">Defeated</span>' : '<span style="font-size:11px;color:var(--text-muted);">Tap to target</span>') : ''}
+        </div>` : ''}
+        <div class="bar-wrap">
+          <div class="bar-label"><span>HP</span><span>${enemy.hp} / ${enemy.maxHp}</span></div>
+          <div class="bar-track"><div class="bar-fill hp-fill" style="width:${hpPct}%"></div></div>
+        </div>
+        <div class="pip-row" data-pips></div>
+        <div class="status-tags" data-tags></div>
+      `;
+
+      const nameBtn = box.querySelector('.enemy-name-btn') as HTMLElement;
+      const toggleEnemyTip = (e: Event) => {
+        e.stopPropagation();
+        if (this.statsTooltipOpen) this.setStatsTooltipOpen(false);
+        this.openEnemyTooltipIndex = this.openEnemyTooltipIndex === idx ? null : idx;
+        this.syncEnemyPanels(battle);
+      };
+      nameBtn.addEventListener('click', toggleEnemyTip);
+      nameBtn.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          toggleEnemyTip(e);
+        }
+      });
+
+      this.renderPips(box.querySelector('[data-pips]') as HTMLElement, enemy.pips);
+      this.renderTags(box.querySelector('[data-tags]') as HTMLElement, enemy.blades, enemy.wards, enemy.traps);
+
+      if (isTooltipOpen) {
+        const tooltip = this.buildEnemyTooltipElement(enemy, battle.scalingTier);
+        box.appendChild(tooltip);
+      }
+
+      enemiesWrap.appendChild(box);
+    });
+  }
+
+  private buildEnemyTooltipElement(
+    enemy: BattleState['enemies'][number],
+    scalingTier?: number
+  ): HTMLElement {
+    const esc = (s: string) =>
+      s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    const school = SCHOOL_INFO[enemy.school];
+
+    const atkMult = 1 + enemy.spellPowerPct / 100;
+    const { consumed: uBlades, remaining: dBlades } = consumeUniqueModifiers(enemy.blades);
+    const bladeMult = uBlades.reduce((a, b) => a * (1 + b.percent / 100), 1);
+
+    const { consumed: uWards, remaining: dWards } = consumeUniqueModifiers(enemy.wards);
+    const wardThru = uWards.reduce((a, w) => a * (1 - w.percent / 100), 1);
+    const wardPct = Math.round((1 - wardThru) * 100);
+
+    const { consumed: uTraps, remaining: dTraps } = consumeUniqueModifiers(enemy.traps);
+    const trapMult = uTraps.reduce((a, t) => a * (1 + t.percent / 100), 1);
+
+    let effPips = 0;
+    for (const p of enemy.pips) effPips += p.power ? 2 : 1;
+
+    const cheatHtml =
+      enemy.activeCheats && enemy.activeCheats.length > 0
+        ? `<div class="st-section">
+            <div class="st-section-label">Boss Phase &amp; Cheat Rules</div>
+            ${enemy.bossPhase ? `<div class="st-row"><span class="st-row-label">Current Phase</span><span class="st-row-val astral">Phase ${enemy.bossPhase} of ${enemy.bossMaxPhase || 3}${scalingTier ? ` · Tier ${scalingTier}` : ''}</span></div>` : ''}
+            ${enemy.activeCheats.map((c) => `<div class="st-note" style="color:#fde68a;font-style:normal;">• ${esc(c)}</div>`).join('')}
+          </div>`
+        : '';
+
+    const tip = document.createElement('div');
+    tip.id = 'bat-enemy-tooltip';
+    tip.setAttribute('role', 'dialog');
+    tip.setAttribute('aria-label', `${enemy.name} Stats Breakdown`);
+    tip.addEventListener('click', (e) => e.stopPropagation());
+    tip.innerHTML = `
+      <div class="st-head">
+        <span class="st-title">${esc(enemy.name)}</span>
+        <button type="button" class="st-close" aria-label="Close enemy breakdown">&times;</button>
+      </div>
+      ${cheatHtml}
+      <div class="st-section">
+        <div class="st-section-label">Enemy Combat Stats</div>
+        <div class="st-row"><span class="st-row-label">School &amp; Pips</span><span class="st-row-val" style="color:${school.color}">${esc(school.name)} · ${effPips} Eff. Pips</span></div>
+        <div class="st-row"><span class="st-row-label">Spell Power</span><span class="st-row-val gold">+${enemy.spellPowerPct}% (&times;${atkMult.toFixed(2)})</span></div>
+        <div class="st-row"><span class="st-row-label">Defense / Resist</span><span class="st-row-val frost">${enemy.defensePct}%</span></div>
+        <div class="st-row"><span class="st-row-label">Critical Chance</span><span class="st-row-val astral">${enemy.critChancePct}%</span></div>
+        <div class="st-row"><span class="st-row-label">Power Pip Affinity</span><span class="st-row-val">${enemy.powerPipChance}%</span></div>
+      </div>
+      <div class="st-section">
+        <div class="st-section-label">Stacked Modifiers</div>
+        <div class="st-row"><span class="st-row-label">Unique Blades (${uBlades.length})</span><span class="st-row-val gold">&times;${bladeMult.toFixed(2)}</span></div>
+        ${dBlades.length > 0 ? `<div class="st-note">${dBlades.length} duplicate blade queued for next cast</div>` : ''}
+        <div class="st-row"><span class="st-row-label">Unique Wards (${uWards.length})</span><span class="st-row-val frost">${uWards.length > 0 ? `-${wardPct}% incoming` : 'None'}</span></div>
+        ${dWards.length > 0 ? `<div class="st-note">${dWards.length} duplicate ward queued</div>` : ''}
+        <div class="st-row"><span class="st-row-label">Unique Traps on Foe (${uTraps.length})</span><span class="st-row-val astral">&times;${trapMult.toFixed(2)}</span></div>
+        ${dTraps.length > 0 ? `<div class="st-note">${dTraps.length} duplicate trap queued</div>` : ''}
+      </div>
+    `;
+    tip.querySelector('.st-close')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.openEnemyTooltipIndex = null;
+      this.syncEnemyTooltipDom();
+    });
+    return tip;
   }
 
   private renderPips(container: HTMLElement, pips: Array<{ power: boolean }>): void {
@@ -560,26 +1091,53 @@ export class GameUI {
     }
   }
 
-  private renderTags(container: HTMLElement, blades: number[], wards: number[], traps: number[]): void {
+  private renderBuffPills(container: HTMLElement | null, buffs: ActiveBuffState[]): void {
+    if (!container) return;
     container.innerHTML = '';
-    blades.forEach((b) => {
-      const s = document.createElement('span');
-      s.className = 'status-tag blade';
-      s.textContent = `+${b}% Blade`;
-      container.appendChild(s);
-    });
-    wards.forEach((w) => {
-      const s = document.createElement('span');
-      s.className = 'status-tag';
-      s.textContent = `-${w}% Ward`;
-      container.appendChild(s);
-    });
-    traps.forEach((t) => {
-      const s = document.createElement('span');
-      s.className = 'status-tag trap';
-      s.textContent = `+${t}% Trap`;
-      container.appendChild(s);
-    });
+    for (const b of buffs) {
+      if (b.battlesRemaining <= 0) continue;
+      const pill = document.createElement('span');
+      pill.className = 'buff-pill';
+      pill.textContent = `✦ ${b.label} (${b.battlesRemaining})`;
+      const parts: string[] = [];
+      if (b.spellPowerPct) parts.push(`+${b.spellPowerPct}% Pwr`);
+      if (b.powerPipPct) parts.push(`+${b.powerPipPct}% PP`);
+      if (b.critPct) parts.push(`+${b.critPct}% Crit`);
+      if (b.defensePct) parts.push(`+${b.defensePct}% Def`);
+      pill.title = parts.join(' · ');
+      container.appendChild(pill);
+    }
+  }
+
+  private renderTags(
+    container: HTMLElement,
+    blades: ModifierToken[],
+    wards: ModifierToken[],
+    traps: ModifierToken[]
+  ): void {
+    container.innerHTML = '';
+    const appendTokens = (tokens: ModifierToken[], cls: string, prefix: string, noun: string) => {
+      const seenCards = new Set<string>();
+      const seenSigs = new Set<string>();
+      tokens.forEach((tok) => {
+        const isDup = seenCards.has(tok.cardId) || seenSigs.has(tok.signature);
+        if (!isDup) {
+          seenCards.add(tok.cardId);
+          seenSigs.add(tok.signature);
+        }
+        const s = document.createElement('span');
+        s.className = `status-tag ${cls} ${isDup ? 'duplicate' : ''}`;
+        s.title = isDup
+          ? `${tok.name} (${tok.pipCost} Pip): Duplicate — saved for next hit!`
+          : `${tok.name} (${tok.pipCost} Pip): ${tok.description} (Stacks with unique ${noun.toLowerCase()}s)`;
+        s.innerHTML = `${prefix}${tok.percent}% ${tok.name.split(' ')[0]}${isDup ? '<span class="dup-note">(next)</span>' : ''}`;
+        container.appendChild(s);
+      });
+    };
+
+    appendTokens(blades, 'blade', '+', 'Blade');
+    appendTokens(wards, '', '-', 'Ward');
+    appendTokens(traps, 'trap', '+', 'Trap');
   }
 
   public openGrimoireModal(
@@ -598,7 +1156,9 @@ export class GameUI {
           ? 'Magical Mounts'
           : this.currentModalTab === 'deck'
             ? 'Spell Grimoire & Deckbuilder'
-            : 'Spellweaver Grimoire';
+            : this.currentModalTab === 'alchemy'
+              ? 'Alchemy & Apothecary Satchel'
+              : 'Spellweaver Grimoire';
     this.modalBackdrop.classList.remove('hidden');
     this.modalTabs.classList.remove('hidden');
 
@@ -606,13 +1166,15 @@ export class GameUI {
       const s = prog.quests[q.id]?.status;
       return s === 'active' || s === 'completed';
     }).length;
+    const totalPotions = Object.values(prog.potions || {}).reduce((a, b) => a + b, 0);
 
     const tabs: Array<{ id: GrimoireTab; label: string }> = [
-      { id: 'quests', label: `Quest Log (${activeCount})` },
+      { id: 'quests', label: `Quests (${activeCount})` },
+      { id: 'alchemy', label: `Alchemy (${totalPotions})` },
       { id: 'mounts', label: `Mounts (${prog.ownedMountIds.length}/${MOUNT_DEFS.length})` },
-      { id: 'gear', label: 'Equipment & Craft' },
-      { id: 'deck', label: `Spell Deck (${prog.deckCardIds.length})` },
-      { id: 'pet', label: 'Companion Pet' },
+      { id: 'gear', label: 'Gear & Craft' },
+      { id: 'deck', label: `Deck (${prog.deckCardIds.length})` },
+      { id: 'pet', label: 'Pet' },
     ];
     this.modalTabs.innerHTML = '';
     for (const t of tabs) {
@@ -704,6 +1266,8 @@ export class GameUI {
       this.renderPetTab(prog, currentRealm);
     } else if (this.currentModalTab === 'quests') {
       this.renderQuestLogTab(prog, activeMountId, currentRealm);
+    } else if (this.currentModalTab === 'alchemy') {
+      this.renderAlchemyContent(prog);
     }
   }
 
@@ -1391,6 +1955,331 @@ export class GameUI {
       onContinue();
     };
     this.modalBody.appendChild(btn);
+  }
+
+  public openAlchemyModal(prog: PlayerProgression): void {
+    this.stopActiveMinigame();
+    this.modalOpen = true;
+    this.modalTitle.textContent = 'Alchemy Crafting Station';
+    this.modalBackdrop.classList.remove('hidden');
+    this.modalTabs.classList.add('hidden');
+    this.modalBody.innerHTML = '';
+    this.renderAlchemyContent(prog);
+  }
+
+  private renderAlchemyContent(prog: PlayerProgression): void {
+    const pantry = document.createElement('div');
+    pantry.className = 'item-card equipped';
+    const herbChips = HERB_DEFS.map((h) => {
+      const qty = prog.herbs?.[h.id] || 0;
+      return `<span class="herb-chip" style="border-color:${h.color}; color:${h.color};" title="${h.realmHint}">${h.name}: ${qty}</span>`;
+    }).join('');
+    pantry.innerHTML = `
+      <div class="quest-card-header">
+        <div class="item-title">Herbal Satchel &amp; Cauldron</div>
+        <span class="status-pill ready">Gold: ${prog.gold}g · Brewed: ${prog.potionsBrewed || 0}</span>
+      </div>
+      <div class="item-stats">Gather glowing herbs across all 4 Shattered Realms to brew health potions, wards, and multi-battle mana buffs.</div>
+      <div class="herb-row">${herbChips}</div>
+    `;
+    this.modalBody.appendChild(pantry);
+
+    if (prog.activeBuffs && prog.activeBuffs.length > 0) {
+      const buffCard = document.createElement('div');
+      buffCard.className = 'item-card';
+      buffCard.innerHTML = `<div class="item-title">Active Mana Buffs</div>`;
+      const row = document.createElement('div');
+      row.className = 'buff-row';
+      this.renderBuffPills(row, prog.activeBuffs);
+      buffCard.appendChild(row);
+      this.modalBody.appendChild(buffCard);
+    }
+
+    const grid = document.createElement('div');
+    grid.className = 'grid-2';
+    for (const r of POTION_RECIPES) {
+      const owned = prog.potions?.[r.id] || 0;
+      let canBrew = prog.gold >= r.goldCost;
+      const reqParts: string[] = [];
+      for (const [hid, need] of Object.entries(r.ingredients) as Array<[HerbId, number]>) {
+        const have = prog.herbs?.[hid] || 0;
+        if (have < need) canBrew = false;
+        const hDef = HERB_MAP[hid];
+        reqParts.push(`<span style="color:${have >= need ? '#86efac' : '#fca5a5'}">${need}x ${hDef.name} (${have})</span>`);
+      }
+      reqParts.push(`<span style="color:${prog.gold >= r.goldCost ? 'var(--gold)' : '#fca5a5'}">${r.goldCost}g</span>`);
+
+      const card = document.createElement('div');
+      card.className = 'item-card';
+      card.style.borderColor = r.color;
+      card.innerHTML = `
+        <div class="quest-card-header">
+          <div class="item-title" style="color:${r.color}">${r.name}</div>
+          <span class="status-pill">Owned: ${owned}</span>
+        </div>
+        <div class="item-stats">${r.rarity} · ${r.category === 'health' ? 'Health Potion' : r.category === 'mana_buff' ? 'Mana Buff' : 'Mythic Elixir'}</div>
+        <div class="item-stats">${r.description}</div>
+        <div class="item-stats">Recipe: ${reqParts.join(' · ')}</div>
+      `;
+
+      const row = document.createElement('div');
+      row.style.display = 'flex';
+      row.style.gap = '6px';
+      row.style.flexWrap = 'wrap';
+      row.style.marginTop = '4px';
+
+      const brewBtn = document.createElement('button');
+      brewBtn.className = 'btn btn-sm btn-primary';
+      brewBtn.disabled = !canBrew;
+      brewBtn.textContent = 'Brew';
+      brewBtn.onclick = () => this.cb.onBrewPotion(r.id);
+      row.appendChild(brewBtn);
+
+      if (owned > 0) {
+        const drinkBtn = document.createElement('button');
+        drinkBtn.className = 'btn btn-sm';
+        drinkBtn.textContent = 'Drink Now';
+        drinkBtn.onclick = () => this.cb.onUsePotionExplore(r.id);
+        row.appendChild(drinkBtn);
+      }
+
+      card.appendChild(row);
+      grid.appendChild(card);
+    }
+    this.modalBody.appendChild(grid);
+  }
+
+  public openBountyBoardModal(prog: PlayerProgression): void {
+    this.stopActiveMinigame();
+    ensureCurrentDailyBounties(prog);
+    const state = prog.dailyBountyState;
+    this.modalOpen = true;
+    this.modalTitle.textContent = 'Aether Academy Daily Bounty Board';
+    this.modalBackdrop.classList.remove('hidden');
+    this.modalTabs.classList.add('hidden');
+    this.modalBody.innerHTML = '';
+
+    const claimedCount = state.bounties.filter((b) => b.claimed).length;
+    const allClaimed = claimedCount >= state.bounties.length;
+
+    const header = document.createElement('div');
+    header.className = 'item-card equipped';
+    header.innerHTML = `
+      <div class="quest-card-header">
+        <div class="item-title">Daily Rotation — ${state.dateKey} (UTC)</div>
+        <span class="status-pill ${allClaimed ? 'ready' : ''}">${claimedCount} / ${state.bounties.length} Claimed</span>
+      </div>
+      <div class="item-stats">Three rotating daily bounties refresh every day at midnight UTC. Complete and claim all three to unlock the Daily Triad Essence Bonus!</div>
+    `;
+
+    const bonusRow = document.createElement('div');
+    bonusRow.style.display = 'flex';
+    bonusRow.style.justifyContent = 'space-between';
+    bonusRow.style.alignItems = 'center';
+    bonusRow.style.flexWrap = 'wrap';
+    bonusRow.style.gap = '8px';
+    bonusRow.innerHTML = `<div class="reward-row">
+      <span class="reward-chip special">Triad Bonus: +${DAILY_TRIAD_BONUS.xp} XP</span>
+      <span class="reward-chip special">+${DAILY_TRIAD_BONUS.gold} Gold</span>
+      <span class="reward-chip special">+${DAILY_TRIAD_BONUS.essence} Essence</span>
+    </div>`;
+
+    const triadBtn = document.createElement('button');
+    triadBtn.className = `btn btn-sm ${allClaimed && !state.allCompletedBonusClaimed ? 'btn-primary' : ''}`;
+    triadBtn.disabled = !allClaimed || state.allCompletedBonusClaimed;
+    triadBtn.textContent = state.allCompletedBonusClaimed
+      ? 'Triad Bonus Claimed ✓'
+      : allClaimed
+        ? 'Claim Triad Bonus!'
+        : `Complete All 3 (${claimedCount}/3)`;
+    triadBtn.onclick = () => this.cb.onClaimDailyTriadBonus();
+    bonusRow.appendChild(triadBtn);
+    header.appendChild(bonusRow);
+    this.modalBody.appendChild(header);
+
+    for (const bp of state.bounties) {
+      const def = DAILY_BOUNTY_MAP[bp.bountyId];
+      if (!def) continue;
+      const ready = !bp.claimed && bp.count >= def.targetCount;
+      const pct = Math.min(100, Math.round((bp.count / def.targetCount) * 100));
+      const realmLabel = def.realmHint === 'any' ? 'Any Realm' : REALM_CONFIGS[def.realmHint].name;
+      const herbReward =
+        def.rewardHerbId && HERB_MAP[def.rewardHerbId]
+          ? `<span class="reward-chip special">+${def.rewardHerbCount || 1}x ${HERB_MAP[def.rewardHerbId].name}</span>`
+          : '';
+
+      const card = document.createElement('div');
+      card.className = `item-card ${ready ? 'equipped' : ''}`;
+      card.innerHTML = `
+        <div class="quest-card-header">
+          <div class="item-title">${def.title}</div>
+          <div class="quest-badges">
+            <span class="realm-pill">${realmLabel}</span>
+            <span class="status-pill ${bp.claimed ? 'done' : ready ? 'ready' : ''}">${bp.claimed ? 'CLAIMED' : ready ? 'READY' : 'ACTIVE'}</span>
+          </div>
+        </div>
+        <div class="item-stats">${def.description}</div>
+        <div class="bar-wrap" style="margin:2px 0;">
+          <div class="bar-label"><span>Progress</span><span>${bp.count} / ${def.targetCount}</span></div>
+          <div class="bar-track" style="height:8px;"><div class="bar-fill ${ready || bp.claimed ? 'pet-fill' : 'xp-fill'}" style="width:${pct}%"></div></div>
+        </div>
+        <div class="reward-row">
+          <span class="reward-chip">+${def.rewardXp} XP</span>
+          <span class="reward-chip">+${def.rewardGold} Gold</span>
+          <span class="reward-chip">+${def.rewardEssence} Essence</span>
+          ${herbReward}
+        </div>
+      `;
+
+      const claimBtn = document.createElement('button');
+      claimBtn.className = `btn btn-sm ${ready ? 'btn-primary' : ''}`;
+      claimBtn.style.alignSelf = 'flex-start';
+      claimBtn.style.marginTop = '4px';
+      claimBtn.disabled = !ready;
+      claimBtn.textContent = bp.claimed ? 'Claimed ✓' : ready ? 'Claim Bounty Reward!' : `${bp.count} / ${def.targetCount}`;
+      claimBtn.onclick = () => this.cb.onClaimBounty(def.id);
+      card.appendChild(claimBtn);
+      this.modalBody.appendChild(card);
+    }
+  }
+
+  public openInspectPlayerModal(remote: RemotePlayerState): void {
+    this.stopActiveMinigame();
+    this.modalOpen = true;
+    const esc = (s: string) =>
+      s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    const school = SCHOOL_INFO[remote.school] || SCHOOL_INFO.ember;
+    const realmName = REALM_CONFIGS[remote.realm]?.name || remote.realm;
+
+    // Synthesize progression snapshot to compute visible loadout stats
+    const tempProg = {
+      level: remote.level,
+      equipped: remote.equippedGear || { hat: '', robe: '', boots: '', staff: '', tome: '' },
+      pet: {
+        name: remote.petName || 'Spark',
+        level: remote.petLevel || 1,
+        xp: 0,
+        xpToNext: 100,
+        stats: { power: 0, guard: 0, crit: 0, pip: 0 },
+      },
+      activeBuffs: [],
+    } as unknown as PlayerProgression;
+    const stats = computePlayerStats(tempProg);
+
+    this.modalTitle.textContent = `Inspect Wizard · ${remote.displayName}`;
+    this.modalBackdrop.classList.remove('hidden');
+    this.modalTabs.classList.add('hidden');
+    this.modalBody.innerHTML = '';
+
+    const summary = document.createElement('div');
+    summary.className = 'item-card equipped';
+    const mountLabel = remote.mountId && MOUNT_MAP[remote.mountId] ? MOUNT_MAP[remote.mountId].name : 'On Foot';
+    const duelStatus = remote.inBattle
+      ? `<span class="status-pill ready">⚔ Dueling ${esc(remote.battleEnemyName || 'Foe')} (Round ${remote.battleRound})</span>`
+      : `<span class="status-pill">Exploring ${esc(realmName)}</span>`;
+    summary.innerHTML = `
+      <div class="quest-card-header">
+        <div>
+          <div class="item-title" style="font-size:20px;color:${school.color}">${esc(remote.displayName)}</div>
+          <div class="item-stats">Level ${remote.level} ${esc(school.name)} Spellweaver · ${remote.battlesWon || 0} Victories</div>
+        </div>
+        ${duelStatus}
+      </div>
+      <div class="item-stats">Companion: <strong style="color:var(--gold)">${esc(remote.petName || 'Spark')} (Lv.${remote.petLevel || 1})</strong> · Mount: ${esc(mountLabel)}</div>
+      <div class="inspect-stat-grid" style="margin-top:4px;">
+        <div class="inspect-stat-chip"><div class="val">${stats.maxHp}</div><div class="lbl">Max HP</div></div>
+        <div class="inspect-stat-chip"><div class="val">+${stats.spellPowerPct}%</div><div class="lbl">Spell Power</div></div>
+        <div class="inspect-stat-chip"><div class="val">${stats.powerPipChance}%</div><div class="lbl">Power Pip</div></div>
+        <div class="inspect-stat-chip"><div class="val">${stats.defensePct}%</div><div class="lbl">Defense</div></div>
+        <div class="inspect-stat-chip"><div class="val">${stats.critChancePct}%</div><div class="lbl">Crit Chance</div></div>
+      </div>
+    `;
+    this.modalBody.appendChild(summary);
+
+    // Equipped Gear Section
+    const gearHeading = document.createElement('div');
+    gearHeading.className = 'item-title';
+    gearHeading.textContent = 'Equipped Arcana Gear';
+    this.modalBody.appendChild(gearHeading);
+
+    const gearGrid = document.createElement('div');
+    gearGrid.className = 'grid-2';
+    const slots: Array<{ key: GearSlot; label: string }> = [
+      { key: 'hat', label: 'Hat' },
+      { key: 'robe', label: 'Robe' },
+      { key: 'boots', label: 'Boots' },
+      { key: 'staff', label: 'Staff' },
+      { key: 'tome', label: 'Tome' },
+    ];
+    for (const s of slots) {
+      const gid = remote.equippedGear?.[s.key] || '';
+      const item = gid ? GEAR_MAP[gid] : undefined;
+      const card = document.createElement('div');
+      card.className = `item-card ${item ? 'equipped' : ''}`;
+      if (item) {
+        const bonuses: string[] = [];
+        if (item.bonusHp) bonuses.push(`+${item.bonusHp} HP`);
+        if (item.bonusSpellPower) bonuses.push(`+${item.bonusSpellPower}% Pwr`);
+        if (item.bonusPowerPip) bonuses.push(`+${item.bonusPowerPip}% PP`);
+        if (item.bonusDefense) bonuses.push(`+${item.bonusDefense}% Def`);
+        card.innerHTML = `
+          <div class="quest-card-header">
+            <div class="item-title">${esc(item.name)}</div>
+            <span class="status-pill">${s.label} · ${item.rarity}</span>
+          </div>
+          <div class="item-stats">${bonuses.join(' · ') || 'Cosmetic Artifact'}</div>
+        `;
+      } else {
+        card.innerHTML = `
+          <div class="quest-card-header">
+            <div class="item-title" style="color:var(--text-muted)">Empty ${s.label}</div>
+            <span class="status-pill">${s.label}</span>
+          </div>
+          <div class="item-stats">No item equipped</div>
+        `;
+      }
+      gearGrid.appendChild(card);
+    }
+    this.modalBody.appendChild(gearGrid);
+
+    // Active Spell Deck Section
+    const deckIds = remote.deckCardIds || [];
+    const deckCounts = new Map<string, number>();
+    for (const cid of deckIds) {
+      deckCounts.set(cid, (deckCounts.get(cid) || 0) + 1);
+    }
+    const deckHeading = document.createElement('div');
+    deckHeading.className = 'item-title';
+    deckHeading.textContent = `Active Spell Deck (${deckIds.length} Cards)`;
+    this.modalBody.appendChild(deckHeading);
+
+    if (deckIds.length === 0) {
+      const emptyCard = document.createElement('div');
+      emptyCard.className = 'item-card';
+      emptyCard.innerHTML = `<div class="item-stats">Deck list unavailable (wizard has not synced deck yet).</div>`;
+      this.modalBody.appendChild(emptyCard);
+    } else {
+      const deckGrid = document.createElement('div');
+      deckGrid.className = 'grid-2';
+      for (const [cid, count] of deckCounts.entries()) {
+        const cDef = CARD_MAP[cid];
+        if (!cDef) continue;
+        const cSchool = SCHOOL_INFO[cDef.school];
+        const card = document.createElement('div');
+        card.className = 'item-card';
+        card.style.borderColor = cSchool.color;
+        card.innerHTML = `
+          <div class="quest-card-header">
+            <div class="item-title" style="color:${cSchool.color}">${esc(cDef.name)}</div>
+            <span class="status-pill">${count > 1 ? `${count}x · ` : ''}${cDef.pipCost} Pip</span>
+          </div>
+          <div class="item-stats">${cSchool.name} · ${cDef.type.toUpperCase()} · ${cDef.accuracy}% Acc</div>
+          <div class="item-stats">${esc(cDef.description)}</div>
+        `;
+        deckGrid.appendChild(card);
+      }
+      this.modalBody.appendChild(deckGrid);
+    }
   }
 
   private stopActiveMinigame(): void {

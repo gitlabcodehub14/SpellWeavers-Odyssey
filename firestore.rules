@@ -1,0 +1,304 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidRealm(realm) {
+      return realm is string && realm in [
+        'sunlit_courtyard',
+        'whispering_wilds',
+        'tempest_crags',
+        'obsidian_spire'
+      ];
+    }
+
+    function isValidSchool(school) {
+      return school is string && school in ['ember', 'frost', 'tempest', 'verdant', 'astral'];
+    }
+
+    function isValidHexColor(col) {
+      return col is string && col.size() >= 4 && col.size() <= 12 && col.matches('^#[0-9a-fA-F]{3,8}$');
+    }
+
+    function isValidCloudSave(data, userId) {
+      return data.keys().hasAll([
+        'ownerId',
+        'schemaVersion',
+        'displayName',
+        'realm',
+        'saveData',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'ownerId',
+        'schemaVersion',
+        'displayName',
+        'realm',
+        'saveData',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.ownerId is string
+      && data.ownerId == userId
+      && data.ownerId == request.auth.uid
+      && data.schemaVersion is int
+      && data.schemaVersion >= 1
+      && data.schemaVersion <= 10
+      && data.displayName is string
+      && data.displayName.size() >= 1
+      && data.displayName.size() <= 20
+      && isValidRealm(data.realm)
+      && data.saveData is map
+      && data.saveData.size() <= 12
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidGearSlotVal(val) {
+      return val is string && val.size() <= 48 && (val == '' || val.matches('^[a-zA-Z0-9_\\-]+$'));
+    }
+
+    function isValidEquippedGear(gear) {
+      return gear is map
+        && gear.keys().hasAll(['hat', 'robe', 'boots', 'staff', 'tome'])
+        && gear.keys().hasOnly(['hat', 'robe', 'boots', 'staff', 'tome'])
+        && isValidGearSlotVal(gear.hat)
+        && isValidGearSlotVal(gear.robe)
+        && isValidGearSlotVal(gear.boots)
+        && isValidGearSlotVal(gear.staff)
+        && isValidGearSlotVal(gear.tome);
+    }
+
+    function isValidDeckCards(deck) {
+      return deck is list
+        && deck.size() <= 40
+        && (
+          deck.size() == 0
+          || (deck[0] is string && deck[0].size() >= 1 && deck[0].size() <= 48 && deck[0].matches('^[a-zA-Z0-9_\\-]+$'))
+        );
+    }
+
+    function isValidPresence(data, userId) {
+      return data.keys().hasAll([
+        'uid',
+        'displayName',
+        'school',
+        'robeColor',
+        'hatStyle',
+        'weaponStyle',
+        'skinColor',
+        'hairColor',
+        'level',
+        'realm',
+        'x',
+        'y',
+        'z',
+        'yaw',
+        'moveSpeed',
+        'mountId',
+        'inBattle',
+        'battleEnemyName',
+        'battleEnemyTemplateId',
+        'battleRound',
+        'battlePlayerHp',
+        'battlePlayerMaxHp',
+        'battleEnemyHp',
+        'battleEnemyMaxHp',
+        'lastSpellName',
+        'lastSpellSchool',
+        'lastSpellSeq',
+        'petName',
+        'petLevel',
+        'battlesWon',
+        'equippedGear',
+        'deckCardIds',
+        'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'uid',
+        'displayName',
+        'school',
+        'robeColor',
+        'hatStyle',
+        'weaponStyle',
+        'skinColor',
+        'hairColor',
+        'level',
+        'realm',
+        'x',
+        'y',
+        'z',
+        'yaw',
+        'moveSpeed',
+        'mountId',
+        'inBattle',
+        'battleEnemyName',
+        'battleEnemyTemplateId',
+        'battleRound',
+        'battlePlayerHp',
+        'battlePlayerMaxHp',
+        'battleEnemyHp',
+        'battleEnemyMaxHp',
+        'lastSpellName',
+        'lastSpellSchool',
+        'lastSpellSeq',
+        'petName',
+        'petLevel',
+        'battlesWon',
+        'equippedGear',
+        'deckCardIds',
+        'updatedAt'
+      ])
+      && data.uid is string
+      && data.uid == userId
+      && data.uid == request.auth.uid
+      && data.displayName is string
+      && data.displayName.size() >= 1
+      && data.displayName.size() <= 20
+      && isValidSchool(data.school)
+      && isValidHexColor(data.robeColor)
+      && data.hatStyle is string && data.hatStyle in ['pointed', 'hood', 'crown']
+      && data.weaponStyle is string && data.weaponStyle in ['staff', 'tome', 'twin']
+      && isValidHexColor(data.skinColor)
+      && isValidHexColor(data.hairColor)
+      && data.level is int && data.level >= 1 && data.level <= 100
+      && isValidRealm(data.realm)
+      && data.x is number && data.x >= -45 && data.x <= 45
+      && data.y is number && data.y >= -5 && data.y <= 30
+      && data.z is number && data.z >= -45 && data.z <= 45
+      && data.yaw is number && data.yaw >= -100 && data.yaw <= 100
+      && data.moveSpeed is number && data.moveSpeed >= 0 && data.moveSpeed <= 30
+      && data.mountId is string && data.mountId in ['', 'flying_carpet', 'astral_stag']
+      && data.inBattle is bool
+      && data.battleEnemyName is string && data.battleEnemyName.size() <= 48
+      && data.battleEnemyTemplateId is string && data.battleEnemyTemplateId.size() <= 40
+      && data.battleRound is int && data.battleRound >= 0 && data.battleRound <= 500
+      && data.battlePlayerHp is int && data.battlePlayerHp >= 0 && data.battlePlayerHp <= 50000
+      && data.battlePlayerMaxHp is int && data.battlePlayerMaxHp >= 1 && data.battlePlayerMaxHp <= 50000
+      && data.battleEnemyHp is int && data.battleEnemyHp >= 0 && data.battleEnemyHp <= 50000
+      && data.battleEnemyMaxHp is int && data.battleEnemyMaxHp >= 0 && data.battleEnemyMaxHp <= 50000
+      && data.lastSpellName is string && data.lastSpellName.size() <= 40
+      && data.lastSpellSchool is string && data.lastSpellSchool in ['', 'ember', 'frost', 'tempest', 'verdant', 'astral']
+      && data.lastSpellSeq is int && data.lastSpellSeq >= 0 && data.lastSpellSeq <= 1000000
+      && data.petName is string && data.petName.size() >= 1 && data.petName.size() <= 24
+      && data.petLevel is int && data.petLevel >= 1 && data.petLevel <= 100
+      && data.battlesWon is int && data.battlesWon >= 0 && data.battlesWon <= 1000000
+      && isValidEquippedGear(data.equippedGear)
+      && isValidDeckCards(data.deckCardIds)
+      && data.updatedAt is timestamp;
+    }
+
+    // Connection check endpoint (no sensitive data exposed)
+    match /test/connection {
+      allow get: if isSignedIn();
+    }
+
+    // Private per-user cloud saves
+    match /saves/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if isSignedIn() && resource.data.ownerId == request.auth.uid;
+      allow create: if isVerifiedUser()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidCloudSave(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidCloudSave(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'schemaVersion',
+          'displayName',
+          'realm',
+          'saveData',
+          'updatedAt'
+        ]);
+      allow delete: if isVerifiedUser() && isValidId(userId) && isOwner(userId);
+    }
+
+    // Real-time multiplayer presence (strictly non-PII)
+    match /presence/{userId} {
+      allow get: if isValidId(userId) && isSignedIn();
+      allow list: if isSignedIn() && isValidRealm(resource.data.realm);
+      allow create: if isVerifiedUser()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidPresence(incoming(), userId)
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidPresence(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'displayName',
+          'school',
+          'robeColor',
+          'hatStyle',
+          'weaponStyle',
+          'skinColor',
+          'hairColor',
+          'level',
+          'realm',
+          'x',
+          'y',
+          'z',
+          'yaw',
+          'moveSpeed',
+          'mountId',
+          'inBattle',
+          'battleEnemyName',
+          'battleEnemyTemplateId',
+          'battleRound',
+          'battlePlayerHp',
+          'battlePlayerMaxHp',
+          'battleEnemyHp',
+          'battleEnemyMaxHp',
+          'lastSpellName',
+          'lastSpellSchool',
+          'lastSpellSeq',
+          'petName',
+          'petLevel',
+          'battlesWon',
+          'equippedGear',
+          'deckCardIds',
+          'updatedAt'
+        ]);
+      allow delete: if isVerifiedUser() && isValidId(userId) && isOwner(userId);
+    }
+  }
+}

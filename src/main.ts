@@ -11,22 +11,30 @@ import {
   MountId,
   PetSnackId,
   PlayerProgression,
+  PotionId,
   RealmId,
+  RemotePlayerState,
   SaveData,
   SchoolId,
   ScreenState,
   WizardCustomization,
 } from './types';
 import {
+  advanceDailyBounties,
   CARD_MAP,
   computePlayerStats,
   computeWorldCompletion,
   createInitialProgression,
+  DAILY_BOUNTY_MAP,
+  DAILY_TRIAD_BONUS,
   DEFAULT_CUSTOMIZATION,
   ENEMY_TEMPLATES,
+  ensureCurrentDailyBounties,
   GEAR_MAP,
+  HERB_MAP,
   MOUNT_MAP,
   PET_SNACK_MAP,
+  POTION_MAP,
   QUEST_DEFS,
   REALM_CONFIGS,
   SCHOOL_INFO,
@@ -36,11 +44,12 @@ import { GameWorld } from './world';
 import { BattleEngine } from './battle';
 import { GameUI, GrimoireTab } from './ui';
 import { MinigameResult } from './petMinigames';
+import { MultiplayerService } from './multiplayer';
 
 const SAVE_KEY = 'spellweaver_save_v1';
 
 interface NearestInteractable {
-  type: 'portal' | 'npc' | 'enemy' | 'shard' | 'scaling_boss' | 'final_boss';
+  type: 'portal' | 'npc' | 'enemy' | 'shard' | 'herb' | 'alchemy' | 'bounty_board' | 'scaling_boss' | 'final_boss';
   id: string;
   label: string;
   dist: number;
@@ -68,6 +77,11 @@ class SpellweaverGame {
   private activeBattleEnemyId: string | null = null;
   private postBattleImmunity = 0;
   private scalingBossSpawnTimer = 38;
+  private multiplayer: MultiplayerService;
+  private lastSpellName = '';
+  private lastSpellSchool: '' | SchoolId = '';
+  private lastSpellSeq = 0;
+  private openModalSource: 'none' | 'grimoire' | 'alchemy' | 'bounty' = 'none';
 
   // Input state
   private keys = new Set<string>();
@@ -82,7 +96,7 @@ class SpellweaverGame {
 
     this.battle = new BattleEngine({
       onPlaySfx: (key) => this.playSfx(key),
-      onCastVfx: (caster, card, hitAmount, missed, targetIndex = 0, isCrit = false) => {
+      onCastVfx: (caster, card, hitAmount, missed, targetIndex = 0, isCrit = false, vfxMeta) => {
         const targetRole =
           card.type === 'attack' || card.type === 'trap'
             ? caster === 'player'
@@ -90,20 +104,49 @@ class SpellweaverGame {
               : 'player'
             : caster;
 
+        const isHighAstral = Boolean(
+          !missed &&
+            (vfxMeta?.highTierAstral ||
+              (card.school === 'astral' &&
+                (card.pipCost >= 3 || card.unlockSource === 'scaling_boss' || card.unlockSource === 'final_boss')))
+        );
+        const stackedWards = !missed ? vfxMeta?.stackedWards || 0 : 0;
+
         this.world.triggerSpellVfx(
           caster,
           card,
           missed,
           () => {
             const pos = this.world.getBattleTargetScreenPos(targetRole, targetIndex);
+            if (isHighAstral) {
+              this.triggerVfxFlash('astral-flash');
+            } else if (stackedWards >= 2) {
+              this.triggerVfxFlash('ward-flash');
+            }
+
             if (missed) {
               this.ui.spawnFloatingNumber(pos.x, pos.y, 'Fizzle!', '#cbd5e1');
             } else if (card.type === 'attack') {
               this.playSfx('hit_impact');
               const txt = isCrit ? `-${hitAmount} CRIT!` : `-${hitAmount}`;
-              this.ui.spawnFloatingNumber(pos.x, pos.y, txt, isCrit ? '#f4cc6c' : SCHOOL_INFO[card.school].color);
+              this.ui.spawnFloatingNumber(
+                pos.x,
+                pos.y,
+                txt,
+                isHighAstral ? '#fff8d6' : isCrit ? '#f4cc6c' : SCHOOL_INFO[card.school].color,
+                { isCrit, isHighAstral }
+              );
+              if (stackedWards >= 2) {
+                this.ui.spawnFloatingNumber(pos.x, pos.y - 38, `🛡️ ${stackedWards}x WARDS!`, '#4cc9f0');
+                if (isHighAstral) {
+                  this.ui.spawnFloatingNumber(pos.x, pos.y - 74, `✦ ${card.name.toUpperCase()}!`, '#fff3c4', { isHighAstral: true });
+                }
+              } else if (isHighAstral) {
+                this.ui.spawnFloatingNumber(pos.x, pos.y - 42, `✦ ${card.name.toUpperCase()}!`, '#fff3c4', { isHighAstral: true });
+              }
             } else if (card.type === 'heal') {
-              this.ui.spawnFloatingNumber(pos.x, pos.y, `+${hitAmount} HP`, '#4ade80');
+              const healTxt = isCrit ? `+${hitAmount} HP CRIT!` : `+${hitAmount} HP`;
+              this.ui.spawnFloatingNumber(pos.x, pos.y, healTxt, isCrit ? '#f4cc6c' : '#4ade80', { isCrit });
             } else if (card.type === 'ward') {
               this.ui.spawnFloatingNumber(pos.x, pos.y, `-${hitAmount}% Ward`, '#4cc9f0');
             } else if (card.type === 'blade') {
@@ -114,12 +157,61 @@ class SpellweaverGame {
               this.ui.spawnFloatingNumber(pos.x, pos.y, card.name, '#f4cc6c');
             }
           },
-          targetIndex
+          targetIndex,
+          vfxMeta
+        );
+      },
+      onBossEvent: (title, _phase, isAstral, isCheat) => {
+        this.ui.showToast(title, 3200);
+        this.triggerVfxFlash(isAstral ? 'astral-flash' : 'ward-flash');
+        this.world.triggerCameraShake(isAstral ? 0.48 : 0.3, 0.42);
+        const pos = this.world.getBattleTargetScreenPos(isCheat ? 'player' : 'enemy', 0);
+        this.ui.spawnFloatingNumber(
+          pos.x,
+          pos.y - 54,
+          title,
+          isAstral ? '#fff8d6' : isCheat ? '#fde68a' : '#c084fc',
+          { isCrit: true, isHighAstral: isAstral }
         );
       },
       onStateChange: () => this.syncBattleUI(),
       onBattleFinished: (victory, summaryLines) => this.handleBattleFinished(victory, summaryLines),
+      onSpellBroadcast: (spellName, school) => {
+        this.lastSpellName = spellName;
+        this.lastSpellSchool = school;
+        this.lastSpellSeq += 1;
+        this.publishMultiplayerPresence(0, true);
+      },
     });
+
+    this.multiplayer = new MultiplayerService(
+      (user) => {
+        this.ui.setCloudAuthStatus(user, this.multiplayer.remotePlayers.length);
+        if (user) {
+          this.multiplayer
+            .loadCloudSave()
+            .then((cloudSave) => {
+              if (cloudSave && this.screen === 'title') {
+                this.savedData = cloudSave;
+                document.getElementById('btn-continue-save')?.classList.remove('hidden');
+                this.ui.showToast('Cloud Odyssey save found! Click Continue Saved Odyssey.', 3200);
+              }
+            })
+            .catch(() => {});
+          this.multiplayer.subscribeToRealm(this.world.currentRealm);
+          if (this.screen === 'playing' || this.screen === 'battle') {
+            this.publishMultiplayerPresence(0, true);
+          }
+        } else {
+          this.world.syncRemotePlayers([]);
+          this.ui.updateRemoteLabels([]);
+        }
+      },
+      (players: RemotePlayerState[]) => {
+        this.world.syncRemotePlayers(players);
+        this.ui.setCloudAuthStatus(this.multiplayer.user, players.length);
+      }
+    );
 
     this.ui = new GameUI(this.customization, {
       onCustomizeChange: (custom) => {
@@ -146,6 +238,14 @@ class SpellweaverGame {
       onBuyPetSnack: (snackId) => this.buyPetSnack(snackId),
       onFeedPetSnack: (snackId, result) => this.feedPetSnack(snackId, result),
       onOpenPetPavilion: () => this.openPetPavilion(),
+      onBrewPotion: (potionId) => this.brewPotion(potionId),
+      onUsePotionExplore: (potionId) => this.usePotionExplore(potionId),
+      onUsePotionBattle: (potionId) => this.battle.usePotion(potionId, this.progression),
+      onClaimBounty: (bountyId) => this.claimBounty(bountyId),
+      onClaimDailyTriadBonus: () => this.claimDailyTriadBonus(),
+      onOpenAlchemyStation: () => this.openAlchemyStation(),
+      onOpenBountyBoard: () => this.openBountyBoard(),
+      onCloudAuthClick: () => this.handleCloudAuthClick(),
       onPlaySfx: (key) => this.playSfx(key),
       onToggleMute: () => {
         this.unlockAudio();
@@ -155,13 +255,28 @@ class SpellweaverGame {
       onInteractClick: () => this.triggerInteract(),
       onModalToggle: (open, tab) => {
         if (open && this.screen === 'playing') {
+          this.openModalSource = 'grimoire';
           this.ui.openGrimoireModal(this.progression, tab, this.world.activeMountId, this.world.currentRealm);
           setTouchControls(null);
-        } else if (!open && this.screen === 'playing') {
-          this.enableExploreTouchControls();
+        } else if (!open) {
+          this.openModalSource = 'none';
+          if (this.screen === 'playing') {
+            this.enableExploreTouchControls();
+          }
         }
       },
       onChangeSchool: (school) => this.changeActiveSchool(school),
+      onInspectRemotePlayer: (uid) => {
+        const remote = this.multiplayer.remotePlayers.find((p) => p.uid === uid);
+        if (!remote) {
+          this.ui.showToast('That wizard has left the realm.');
+          return;
+        }
+        this.playSfx('ui_click');
+        setTouchControls(null);
+        this.openModalSource = 'grimoire';
+        this.ui.openInspectPlayerModal(remote);
+      },
     });
 
     this.bindEvents();
@@ -195,12 +310,13 @@ class SpellweaverGame {
       ]);
 
       const rawSave = await loadState<SaveData | null>(SAVE_KEY, null);
-      if (rawSave && rawSave.schemaVersion === 1 && rawSave.customization && rawSave.progression) {
+      if (rawSave && rawSave.schemaVersion >= 1 && rawSave.customization && rawSave.progression) {
         this.savedData = rawSave;
       }
 
       this.world.applyWizardCustomization(this.customization);
       this.ui.setMuteLabel(this.audio.isMuted());
+      this.ui.setCloudAuthStatus(this.multiplayer.user, this.multiplayer.remotePlayers.length);
       this.ui.setReady(Boolean(this.savedData));
 
       registerAutoSave(() => {
@@ -330,6 +446,14 @@ class SpellweaverGame {
     this.audio.playSfx(key);
   }
 
+  private triggerVfxFlash(flashClass: 'astral-flash' | 'ward-flash'): void {
+    const el = document.getElementById('vfx-flash');
+    if (!el) return;
+    el.classList.remove('astral-flash', 'ward-flash');
+    void el.offsetWidth;
+    el.classList.add(flashClass);
+  }
+
   private enableExploreTouchControls(): void {
     setTouchControls({
       dpad: 'wasd',
@@ -348,13 +472,199 @@ class SpellweaverGame {
   private openGrimoire(tab: GrimoireTab): void {
     if (this.screen !== 'playing') return;
     this.playSfx('ui_click');
+    this.openModalSource = 'grimoire';
     this.ui.openGrimoireModal(this.progression, tab, this.world.activeMountId, this.world.currentRealm);
     setTouchControls(null);
+  }
+
+  private openAlchemyStation(): void {
+    if (this.screen !== 'playing') return;
+    this.playSfx('ui_click');
+    this.openModalSource = 'alchemy';
+    this.ui.openAlchemyModal(this.progression);
+    setTouchControls(null);
+  }
+
+  private openBountyBoard(): void {
+    if (this.screen !== 'playing') return;
+    ensureCurrentDailyBounties(this.progression);
+    this.playSfx('ui_click');
+    this.openModalSource = 'bounty';
+    this.ui.openBountyBoardModal(this.progression);
+    setTouchControls(null);
+  }
+
+  private async handleCloudAuthClick(): Promise<void> {
+    this.unlockAudio();
+    try {
+      if (this.multiplayer.user) {
+        await this.multiplayer.signOutUser();
+        this.ui.setCloudAuthStatus(null, 0);
+        this.ui.showToast('Signed out of Cloud & Multiplayer (local save still active).');
+      } else {
+        const user = await this.multiplayer.signInWithGoogle();
+        if (user) {
+          this.ui.setCloudAuthStatus(user, this.multiplayer.remotePlayers.length);
+          this.ui.showToast(`Welcome, ${user.displayName || 'Spellweaver'}! Cloud saves & live co-op enabled.`);
+          if (this.screen === 'playing' || this.screen === 'battle') {
+            this.multiplayer.subscribeToRealm(this.world.currentRealm);
+            this.saveProgress();
+            this.publishMultiplayerPresence(0, true);
+          }
+        }
+      }
+    } catch {
+      this.ui.showToast('Google sign-in was cancelled or blocked by popup settings.');
+    }
+  }
+
+  private brewPotion(potionId: PotionId): void {
+    const recipe = POTION_MAP[potionId];
+    if (!recipe) return;
+    if (this.progression.gold < recipe.goldCost) {
+      this.ui.showToast('Not enough Gold to brew that potion!');
+      return;
+    }
+    for (const [hid, need] of Object.entries(recipe.ingredients)) {
+      const key = hid as keyof typeof this.progression.herbs;
+      if ((this.progression.herbs[key] || 0) < (need || 0)) {
+        this.ui.showToast(`Missing ${HERB_MAP[key].name}!`);
+        return;
+      }
+    }
+    this.progression.gold -= recipe.goldCost;
+    for (const [hid, need] of Object.entries(recipe.ingredients)) {
+      const key = hid as keyof typeof this.progression.herbs;
+      this.progression.herbs[key] = (this.progression.herbs[key] || 0) - (need || 0);
+    }
+    this.progression.potions[potionId] = (this.progression.potions[potionId] || 0) + 1;
+    this.progression.potionsBrewed = (this.progression.potionsBrewed || 0) + 1;
+    this.progression.score += 45;
+
+    const doneBounties = advanceDailyBounties(this.progression, 'brew_potion', 'any_potion');
+    this.playSfx('quest_complete');
+    this.ui.showToast(
+      doneBounties.length > 0
+        ? `Brewed ${recipe.name}! ★ Bounty Ready: ${doneBounties[0]}!`
+        : `Brewed ${recipe.name}!`
+    );
+    this.refreshExploreHud();
+    if (this.openModalSource === 'alchemy') {
+      this.ui.openAlchemyModal(this.progression);
+    } else if (this.openModalSource === 'grimoire') {
+      this.ui.openGrimoireModal(this.progression, 'alchemy', this.world.activeMountId, this.world.currentRealm);
+    }
+    this.saveProgress();
+  }
+
+  private usePotionExplore(potionId: PotionId): void {
+    const recipe = POTION_MAP[potionId];
+    const qty = this.progression.potions[potionId] || 0;
+    if (!recipe || qty <= 0) return;
+
+    this.progression.potions[potionId] = qty - 1;
+    const statsBefore = computePlayerStats(this.progression);
+    const notes: string[] = [];
+
+    if (recipe.fullHeal) {
+      this.progression.hp = statsBefore.maxHp;
+      notes.push('Full HP');
+    } else if (recipe.healAmount) {
+      this.progression.hp = Math.min(statsBefore.maxHp, this.progression.hp + recipe.healAmount);
+      notes.push(`+${recipe.healAmount} HP`);
+    }
+    if (recipe.buff) {
+      this.progression.activeBuffs = (this.progression.activeBuffs || []).filter((b) => b.id !== recipe.id && b.battlesRemaining > 0);
+      this.progression.activeBuffs.push({
+        id: recipe.id,
+        label: recipe.buff.label,
+        spellPowerPct: recipe.buff.spellPowerPct,
+        powerPipPct: recipe.buff.powerPipPct,
+        critPct: recipe.buff.critPct,
+        defensePct: recipe.buff.defensePct,
+        battlesRemaining: recipe.buff.battles,
+      });
+      notes.push(`${recipe.buff.label} (${recipe.buff.battles} battles)`);
+    }
+
+    const updated = computePlayerStats(this.progression);
+    this.progression.hp = Math.min(updated.maxHp, this.progression.hp);
+    this.playSfx('spell_verdant');
+    this.ui.showToast(`Drank ${recipe.name}: ${notes.join(', ')}!`);
+    this.refreshExploreHud();
+    this.ui.updateLowHealthPulse(this.progression.hp, updated.maxHp, true);
+    if (this.openModalSource === 'alchemy') {
+      this.ui.openAlchemyModal(this.progression);
+    } else if (this.openModalSource === 'grimoire') {
+      this.ui.openGrimoireModal(this.progression, 'alchemy', this.world.activeMountId, this.world.currentRealm);
+    }
+    this.saveProgress();
+  }
+
+  private applyXpAndLevelUp(xpGain: number): string[] {
+    this.progression.xp += xpGain;
+    const unlocked: string[] = [];
+    while (this.progression.xp >= this.progression.xpToNext) {
+      this.progression.xp -= this.progression.xpToNext;
+      this.progression.level += 1;
+      this.progression.xpToNext = Math.round(this.progression.xpToNext * 1.45);
+      for (const c of SPELL_CARDS) {
+        if (!c.unlockSource && c.unlockLevel <= this.progression.level && !this.progression.unlockedCardIds.includes(c.id)) {
+          this.progression.unlockedCardIds.push(c.id);
+          unlocked.push(c.name);
+        }
+      }
+    }
+    return unlocked;
+  }
+
+  private claimBounty(bountyId: string): void {
+    ensureCurrentDailyBounties(this.progression);
+    const bp = this.progression.dailyBountyState.bounties.find((b) => b.bountyId === bountyId);
+    const def = DAILY_BOUNTY_MAP[bountyId];
+    if (!bp || !def || bp.claimed || bp.count < def.targetCount) return;
+
+    bp.claimed = true;
+    this.progression.gold += def.rewardGold;
+    this.progression.essence += def.rewardEssence;
+    this.progression.score += def.rewardXp * 12;
+    if (def.rewardHerbId) {
+      this.progression.herbs[def.rewardHerbId] =
+        (this.progression.herbs[def.rewardHerbId] || 0) + (def.rewardHerbCount || 1);
+    }
+    const newSpells = this.applyXpAndLevelUp(def.rewardXp);
+    const stats = computePlayerStats(this.progression);
+    this.progression.hp = Math.min(stats.maxHp, this.progression.hp + 20);
+    this.playSfx(newSpells.length > 0 ? 'level_up' : 'quest_complete');
+    this.ui.showToast(`Claimed "${def.title}": +${def.rewardEssence} Essence, +${def.rewardGold}g!`);
+    this.refreshExploreHud();
+    this.ui.openBountyBoardModal(this.progression);
+    this.saveProgress();
+  }
+
+  private claimDailyTriadBonus(): void {
+    ensureCurrentDailyBounties(this.progression);
+    const st = this.progression.dailyBountyState;
+    if (st.allCompletedBonusClaimed || !st.bounties.every((b) => b.claimed)) return;
+
+    st.allCompletedBonusClaimed = true;
+    this.progression.gold += DAILY_TRIAD_BONUS.gold;
+    this.progression.essence += DAILY_TRIAD_BONUS.essence;
+    this.progression.score += DAILY_TRIAD_BONUS.xp * 15;
+    this.applyXpAndLevelUp(DAILY_TRIAD_BONUS.xp);
+    const stats = computePlayerStats(this.progression);
+    this.progression.hp = stats.maxHp;
+    this.playSfx('level_up');
+    this.ui.showToast(`★ Daily Triad Bonus Claimed! +${DAILY_TRIAD_BONUS.essence} Essence & +${DAILY_TRIAD_BONUS.gold}g!`);
+    this.refreshExploreHud();
+    this.ui.openBountyBoardModal(this.progression);
+    this.saveProgress();
   }
 
   private openPetPavilion(): void {
     if (this.screen !== 'playing') return;
     this.playSfx('ui_click');
+    this.openModalSource = 'none';
     this.ui.openPetPavilion(this.progression, 'hub');
     setTouchControls(null);
   }
@@ -429,6 +739,9 @@ class SpellweaverGame {
     this.scalingBossSpawnTimer = 34;
 
     deleteState(SAVE_KEY).catch(() => {});
+    if (this.multiplayer.isSignedInVerified()) {
+      this.multiplayer.deleteCloudSave().catch(() => {});
+    }
     this.world.setMountVisual(null, true);
     this.world.applyWizardCustomization(this.customization, this.progression.equipped.robe);
     this.world.loadRealm('sunlit_courtyard', this.progression.collectedShards);
@@ -442,6 +755,8 @@ class SpellweaverGame {
     this.switchBgm('explore');
     this.playSfx('portal');
     this.ui.showToast(`Welcome to Aether Academy, ${custom.name}!`);
+    this.multiplayer.subscribeToRealm('sunlit_courtyard');
+    this.publishMultiplayerPresence(0, true);
     this.saveProgress();
   }
 
@@ -489,6 +804,11 @@ class SpellweaverGame {
       ...savedProg,
       pet: mergedPet,
       petSnacks: mergedSnacks,
+      herbs: { ...defaults.herbs, ...(savedProg.herbs || {}) },
+      potions: { ...defaults.potions, ...(savedProg.potions || {}) },
+      activeBuffs: Array.isArray(savedProg.activeBuffs) ? savedProg.activeBuffs : [],
+      potionsBrewed: savedProg.potionsBrewed || 0,
+      dailyBountyState: savedProg.dailyBountyState || defaults.dailyBountyState,
       unlockedCardIds: Array.from(unlockedSet),
       quests: mergedQuests,
       trackedQuestId: savedProg.trackedQuestId ?? defaults.trackedQuestId,
@@ -498,6 +818,7 @@ class SpellweaverGame {
       finalBossDefeated: Boolean(savedProg.finalBossDefeated),
       visitedRealms: Array.isArray(savedProg.visitedRealms) ? savedProg.visitedRealms : ['sunlit_courtyard'],
     };
+    ensureCurrentDailyBounties(this.progression);
 
     const realm: RealmId = REALM_CONFIGS[this.savedData.realm] ? this.savedData.realm : 'sunlit_courtyard';
     this.world.setMountVisual(null, true);
@@ -520,6 +841,8 @@ class SpellweaverGame {
     this.enableExploreTouchControls();
     this.switchBgm('explore');
     this.playSfx('portal');
+    this.multiplayer.subscribeToRealm(realm);
+    this.publishMultiplayerPresence(0, true);
     this.ui.showToast(`Welcome back, ${this.customization.name}!`);
   }
 
@@ -588,6 +911,8 @@ class SpellweaverGame {
     this.world.spawnSparks(this.world.playerPos.clone().add(new THREE.Vector3(0, 1.2, 0)), 0x4cc9f0, 28);
     this.refreshExploreHud();
     this.ui.showToast(`Arrived at ${REALM_CONFIGS[targetRealm].name}!`);
+    this.multiplayer.subscribeToRealm(targetRealm);
+    this.publishMultiplayerPresence(0, true);
 
     // Chance for a Scaling Rival Boss to ambush shortly after realm travel
     this.scalingBossSpawnTimer = 18 + Math.random() * 24;
@@ -627,10 +952,14 @@ class SpellweaverGame {
       this.world.setBattleEnemyAlive(idx, en.hp > 0);
     });
     this.ui.updateLowHealthPulse(st.player.hp, st.player.maxHp, true);
-    this.ui.updateBattleHud(st, (cardId) => {
-      const card = CARD_MAP[cardId];
-      return card ? this.battle.canAffordCard(st.player, card) : false;
-    });
+    this.ui.updateBattleHud(
+      st,
+      (cardId) => {
+        const card = CARD_MAP[cardId];
+        return card ? this.battle.canAffordCard(st.player, card) : false;
+      },
+      this.progression
+    );
   }
 
   private handleBattleFinished(victory: boolean, summaryLines: string[]): void {
@@ -656,6 +985,7 @@ class SpellweaverGame {
     const stats = computePlayerStats(this.progression);
     this.refreshExploreHud();
     this.ui.updateLowHealthPulse(this.progression.hp, stats.maxHp, true);
+    this.publishMultiplayerPresence(0, true);
     this.saveProgress();
 
     this.ui.openBattleResult(victory, summaryLines, () => {
@@ -852,7 +1182,36 @@ class SpellweaverGame {
       this.startBattle('cataclysm_sovereign', 'final_sovereign_boss');
     } else if (item.type === 'shard') {
       this.collectShard(item.id);
+    } else if (item.type === 'herb') {
+      this.gatherHerb(item.id);
+    } else if (item.type === 'alchemy') {
+      this.openAlchemyStation();
+    } else if (item.type === 'bounty_board') {
+      this.openBountyBoard();
     }
+  }
+
+  private gatherHerb(herbEntityId: string): void {
+    const hb = this.world.herbs.find((h) => h.id === herbEntityId);
+    if (!hb || hb.collected) return;
+    hb.collected = true;
+    hb.respawnTimer = 35;
+    hb.root.visible = false;
+
+    const def = HERB_MAP[hb.herbId];
+    this.progression.herbs[hb.herbId] = (this.progression.herbs[hb.herbId] || 0) + 1;
+    this.progression.score += 35;
+    this.playSfx('shard_pickup');
+    this.world.spawnSparks(hb.root.position.clone().add(new THREE.Vector3(0, 0.7, 0)), def.hex, 16);
+
+    const doneBounties = advanceDailyBounties(this.progression, 'gather_herb', 'any_herb');
+    this.ui.showToast(
+      doneBounties.length > 0
+        ? `Gathered ${def.name}! ★ Bounty Ready: ${doneBounties[0]}!`
+        : `Gathered +1 ${def.name}!`
+    );
+    this.refreshExploreHud();
+    this.saveProgress();
   }
 
   private collectShard(shardId: string): void {
@@ -884,6 +1243,10 @@ class SpellweaverGame {
       }
     } else {
       this.ui.showToast('Collected Astral Shard (+1 Essence, +8 Gold)!');
+    }
+    const doneShardBounties = advanceDailyBounties(this.progression, 'collect_shard', 'any_shard');
+    if (doneShardBounties.length > 0) {
+      this.ui.showToast(`★ Daily Bounty Ready: ${doneShardBounties[0]}!`);
     }
 
     this.refreshExploreHud();
@@ -992,6 +1355,36 @@ class SpellweaverGame {
         }
       }
 
+      for (const hb of this.world.herbs) {
+        if (hb.collected) continue;
+        const d = Math.hypot(this.world.playerPos.x - hb.root.position.x, this.world.playerPos.z - hb.root.position.z);
+        if (d < 1.75) {
+          this.gatherHerb(hb.id);
+        } else if (d < 3.4) {
+          consider({ type: 'herb', id: hb.id, label: `Gather ${HERB_MAP[hb.herbId].name}`, dist: d });
+        }
+      }
+
+      if (this.world.alchemyStationPos) {
+        const d = Math.hypot(
+          this.world.playerPos.x - this.world.alchemyStationPos.x,
+          this.world.playerPos.z - this.world.alchemyStationPos.z
+        );
+        if (d < 4.0) {
+          consider({ type: 'alchemy', id: 'alchemy_station', label: 'Open Alchemy Crafting Station', dist: d });
+        }
+      }
+
+      if (this.world.bountyBoardPos) {
+        const d = Math.hypot(
+          this.world.playerPos.x - this.world.bountyBoardPos.x,
+          this.world.playerPos.z - this.world.bountyBoardPos.z
+        );
+        if (d < 4.0) {
+          consider({ type: 'bounty_board', id: 'bounty_board', label: 'Inspect Daily Bounty Board', dist: d });
+        }
+      }
+
       for (const p of this.world.portals) {
         const d = Math.hypot(this.world.playerPos.x - p.def.x, this.world.playerPos.z - p.def.z);
         if (d < 3.8) {
@@ -1083,7 +1476,51 @@ class SpellweaverGame {
     if (hadScalingBoss && !this.world.scalingBoss && this.screen === 'playing') {
       this.ui.setScalingBossBanner(null);
     }
+
+    if (this.screen === 'playing' || this.screen === 'battle') {
+      this.publishMultiplayerPresence(moveSpeed, false);
+    }
+    if (this.screen === 'playing') {
+      this.ui.updateRemoteLabels(this.world.getRemotePlayerLabels());
+    }
     this.syncWindowState();
+  }
+
+  private publishMultiplayerPresence(moveSpeed: number, force: boolean): void {
+    if (!this.multiplayer.isSignedInVerified()) return;
+    const st = this.battle.state;
+    const inBattle = Boolean(this.screen === 'battle' && st);
+    const enemy = st?.enemies[st.selectedTargetIndex] || st?.enemies[0];
+    this.multiplayer.publishPresence(
+      {
+        customization: this.customization,
+        level: this.progression.level,
+        realm: this.world.currentRealm,
+        x: this.world.playerPos.x,
+        y: this.world.playerPos.y,
+        z: this.world.playerPos.z,
+        yaw: this.world.playerYaw,
+        moveSpeed,
+        mountId: this.world.activeMountId,
+        inBattle,
+        battleEnemyName: inBattle && enemy ? enemy.name : '',
+        battleEnemyTemplateId: inBattle && st ? st.enemyTemplateId : '',
+        battleRound: inBattle && st ? st.round : 0,
+        battlePlayerHp: inBattle && st ? st.player.hp : this.progression.hp,
+        battlePlayerMaxHp: inBattle && st ? st.player.maxHp : computePlayerStats(this.progression).maxHp,
+        battleEnemyHp: inBattle && enemy ? enemy.hp : 0,
+        battleEnemyMaxHp: inBattle && enemy ? enemy.maxHp : 0,
+        lastSpellName: this.lastSpellName,
+        lastSpellSchool: this.lastSpellSchool,
+        lastSpellSeq: this.lastSpellSeq,
+        petName: this.progression.pet?.name || 'Spark',
+        petLevel: this.progression.pet?.level || 1,
+        battlesWon: this.progression.battlesWon || 0,
+        equippedGear: { ...this.progression.equipped },
+        deckCardIds: [...this.progression.deckCardIds],
+      },
+      force
+    );
   }
 
   private loop(time: number): void {
@@ -1101,7 +1538,7 @@ class SpellweaverGame {
 
   private buildSaveSnapshot(): SaveData {
     return {
-      schemaVersion: 1,
+      schemaVersion: 2,
       customization: { ...this.customization },
       progression: structuredClone(this.progression),
       realm: this.world.currentRealm,
@@ -1114,7 +1551,11 @@ class SpellweaverGame {
   }
 
   private saveProgress(): void {
-    saveState(SAVE_KEY, this.buildSaveSnapshot()).catch(() => {});
+    const snap = this.buildSaveSnapshot();
+    saveState(SAVE_KEY, snap).catch(() => {});
+    if (this.multiplayer.isSignedInVerified()) {
+      this.multiplayer.saveCloudSave(snap).catch(() => {});
+    }
   }
 
   private syncWindowState(): void {

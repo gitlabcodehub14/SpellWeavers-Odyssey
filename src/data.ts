@@ -1,12 +1,19 @@
 import {
+  DailyBountyDef,
+  DailyBountyObjectiveType,
+  DailyBountyState,
   EnemyTemplate,
   GearItemDef,
   GearSlot,
+  HerbDef,
+  HerbId,
   MountDef,
   MountId,
   PetSnackDef,
   PetSnackId,
   PlayerProgression,
+  PotionId,
+  PotionRecipeDef,
   QuestDef,
   QuestProgress,
   RealmId,
@@ -155,6 +162,342 @@ export const MOUNT_DEFS: MountDef[] = [
 export const MOUNT_MAP: Record<MountId, MountDef> = Object.fromEntries(
   MOUNT_DEFS.map((m) => [m.id, m])
 ) as Record<MountId, MountDef>;
+
+export const HERB_DEFS: HerbDef[] = [
+  {
+    id: 'sunleaf',
+    name: 'Sunleaf Herb',
+    color: '#86efac',
+    hex: 0x4ade80,
+    realmHint: 'Sunlit Courtyard & Whispering Wilds',
+    description: 'Golden-edged medicinal leaf thriving in sunlit Academy groves.',
+  },
+  {
+    id: 'moonblossom',
+    name: 'Moonblossom',
+    color: '#7dd3fc',
+    hex: 0x38bdf8,
+    realmHint: 'Whispering Wilds & Sunlit Courtyard',
+    description: 'Cool luminous petal steeped for restorative and mana-clearing draughts.',
+  },
+  {
+    id: 'stormroot',
+    name: 'Stormroot',
+    color: '#c084fc',
+    hex: 0xa855f7,
+    realmHint: 'Tempest Crags & Whispering Wilds',
+    description: 'Crackling gnarled root charged by lightning-scarred highland soil.',
+  },
+  {
+    id: 'embercap',
+    name: 'Embercap Mushroom',
+    color: '#fb923c',
+    hex: 0xff6b35,
+    realmHint: 'Obsidian Spire & Tempest Crags',
+    description: 'Smoldering volcanic cap prized for mythic power and phoenix elixirs.',
+  },
+];
+
+export const HERB_MAP: Record<HerbId, HerbDef> = Object.fromEntries(
+  HERB_DEFS.map((h) => [h.id, h])
+) as Record<HerbId, HerbDef>;
+
+export const POTION_RECIPES: PotionRecipeDef[] = [
+  {
+    id: 'minor_health_elixir',
+    name: 'Sunleaf Healing Potion',
+    category: 'health',
+    rarity: 'Common',
+    color: '#4ade80',
+    description: 'Restores +95 Health instantly in exploration or during your battle turn.',
+    ingredients: { sunleaf: 2 },
+    goldCost: 10,
+    healAmount: 95,
+  },
+  {
+    id: 'greater_health_elixir',
+    name: 'Moonbloom Restorative',
+    category: 'health',
+    rarity: 'Arcane',
+    color: '#38bdf8',
+    description: 'Restores +195 Health and weaves a unique -35% Moonbloom Ward in battle.',
+    ingredients: { sunleaf: 2, moonblossom: 2 },
+    goldCost: 22,
+    healAmount: 195,
+    battleWardPct: 35,
+    battleWardName: 'Moonbloom Ward',
+  },
+  {
+    id: 'mana_surge_draught',
+    name: 'Arcane Mana Surge',
+    category: 'mana_buff',
+    rarity: 'Arcane',
+    color: '#c084fc',
+    description: 'Mana Buff: +25% Spell Power & +20% Power Pip chance for 3 battles. In battle: +2 Pips & draw 1 card!',
+    ingredients: { moonblossom: 2, stormroot: 1 },
+    goldCost: 28,
+    battleGrantPips: 2,
+    battleDrawCards: 1,
+    buff: {
+      label: 'Arcane Mana Surge',
+      spellPowerPct: 25,
+      powerPipPct: 20,
+      critPct: 0,
+      defensePct: 0,
+      battles: 3,
+    },
+  },
+  {
+    id: 'tempest_focus_tonic',
+    name: 'Stormcaller Focus Tonic',
+    category: 'mana_buff',
+    rarity: 'Arcane',
+    color: '#60a5fa',
+    description: 'Mana Buff: +28% Crit Chance & +15% Power Pip chance for 2 battles. In battle: +2 Pips!',
+    ingredients: { stormroot: 2, embercap: 1 },
+    goldCost: 34,
+    battleGrantPips: 2,
+    buff: {
+      label: 'Stormcaller Focus',
+      spellPowerPct: 10,
+      powerPipPct: 15,
+      critPct: 28,
+      defensePct: 0,
+      battles: 2,
+    },
+  },
+  {
+    id: 'phoenix_draught',
+    name: 'Embercap Phoenix Draught',
+    category: 'elixir',
+    rarity: 'Mythic',
+    color: '#fb923c',
+    description: 'Full HP restore + Mythic Mana Buff: +40% Spell Power & +15% Defense for 3 battles!',
+    ingredients: { embercap: 2, moonblossom: 1, sunleaf: 1 },
+    goldCost: 50,
+    fullHeal: true,
+    battleGrantPips: 2,
+    buff: {
+      label: 'Phoenix Ascendance',
+      spellPowerPct: 40,
+      powerPipPct: 15,
+      critPct: 10,
+      defensePct: 15,
+      battles: 3,
+    },
+  },
+];
+
+export const POTION_MAP: Record<PotionId, PotionRecipeDef> = Object.fromEntries(
+  POTION_RECIPES.map((r) => [r.id, r])
+) as Record<PotionId, PotionRecipeDef>;
+
+export const DAILY_TRIAD_BONUS = {
+  xp: 160,
+  gold: 130,
+  essence: 8,
+};
+
+export const DAILY_BOUNTY_POOL: DailyBountyDef[] = [
+  {
+    id: 'b_courtyard_watch',
+    title: 'Courtyard Golem Patrol',
+    description: 'Defeat 2 Mossbound Golems around the Sunlit Courtyard.',
+    objectiveType: 'defeat_enemy',
+    targetId: 'courtyard_golem',
+    targetCount: 2,
+    realmHint: 'sunlit_courtyard',
+    rewardXp: 75,
+    rewardGold: 60,
+    rewardEssence: 4,
+    rewardHerbId: 'sunleaf',
+    rewardHerbCount: 2,
+  },
+  {
+    id: 'b_herb_forage',
+    title: 'Apothecary Harvest',
+    description: 'Gather 3 herbal ingredients from any of the Shattered Realms.',
+    objectiveType: 'gather_herb',
+    targetId: 'any_herb',
+    targetCount: 3,
+    realmHint: 'any',
+    rewardXp: 65,
+    rewardGold: 55,
+    rewardEssence: 4,
+    rewardHerbId: 'moonblossom',
+    rewardHerbCount: 2,
+  },
+  {
+    id: 'b_alchemy_brew',
+    title: 'Cauldron Apprentice',
+    description: 'Brew 2 potions or mana buffs at the Alchemy Crafting Station.',
+    objectiveType: 'brew_potion',
+    targetId: 'any_potion',
+    targetCount: 2,
+    realmHint: 'sunlit_courtyard',
+    rewardXp: 70,
+    rewardGold: 50,
+    rewardEssence: 5,
+    rewardHerbId: 'stormroot',
+    rewardHerbCount: 2,
+  },
+  {
+    id: 'b_duelist_streak',
+    title: 'Academy Duelist',
+    description: 'Win 3 spell duels against monsters in any realm.',
+    objectiveType: 'defeat_any',
+    targetId: 'any_enemy',
+    targetCount: 3,
+    realmHint: 'any',
+    rewardXp: 95,
+    rewardGold: 80,
+    rewardEssence: 5,
+  },
+  {
+    id: 'b_shard_sweep',
+    title: 'Ley-Line Collector',
+    description: 'Gather 2 Astral Shards across the Shattered Realms.',
+    objectiveType: 'collect_shard',
+    targetId: 'any_shard',
+    targetCount: 2,
+    realmHint: 'any',
+    rewardXp: 80,
+    rewardGold: 65,
+    rewardEssence: 6,
+  },
+  {
+    id: 'b_wilds_purge',
+    title: 'Whispering Grove Ward',
+    description: 'Banish 2 Rift Phantoms haunting the Whispering Wilds.',
+    objectiveType: 'defeat_enemy',
+    targetId: 'wilds_wisp',
+    targetCount: 2,
+    realmHint: 'whispering_wilds',
+    rewardXp: 110,
+    rewardGold: 85,
+    rewardEssence: 6,
+    rewardHerbId: 'moonblossom',
+    rewardHerbCount: 2,
+  },
+  {
+    id: 'b_tempest_cull',
+    title: 'Highland Stormbreaker',
+    description: 'Defeat 2 Galebound Elementals in Tempest Crags.',
+    objectiveType: 'defeat_enemy',
+    targetId: 'tempest_elemental',
+    targetCount: 2,
+    realmHint: 'tempest_crags',
+    rewardXp: 125,
+    rewardGold: 95,
+    rewardEssence: 7,
+    rewardHerbId: 'stormroot',
+    rewardHerbCount: 2,
+  },
+  {
+    id: 'b_obsidian_hunt',
+    title: 'Spire Acolyte Hunt',
+    description: 'Defeat 2 Obsidian Acolytes guarding the Obsidian Spire.',
+    objectiveType: 'defeat_enemy',
+    targetId: 'obsidian_acolyte',
+    targetCount: 2,
+    realmHint: 'obsidian_spire',
+    rewardXp: 140,
+    rewardGold: 110,
+    rewardEssence: 7,
+    rewardHerbId: 'embercap',
+    rewardHerbCount: 2,
+  },
+  {
+    id: 'b_rival_bounty',
+    title: 'Most Wanted: Rival Magister',
+    description: 'Defeat Rival Magister Vex (Scaling Boss) when he ambushes any realm.',
+    objectiveType: 'defeat_scaling_boss',
+    targetId: 'scaling_rival_boss',
+    targetCount: 1,
+    realmHint: 'any',
+    rewardXp: 155,
+    rewardGold: 130,
+    rewardEssence: 9,
+    rewardHerbId: 'embercap',
+    rewardHerbCount: 2,
+  },
+];
+
+export const DAILY_BOUNTY_MAP: Record<string, DailyBountyDef> = Object.fromEntries(
+  DAILY_BOUNTY_POOL.map((b) => [b.id, b])
+);
+
+export function getTodayUtcKey(date: Date = new Date()): string {
+  return date.toISOString().slice(0, 10);
+}
+
+function hashStringSeed(str: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return Math.abs(h);
+}
+
+export function createDailyBountyState(dateKey: string = getTodayUtcKey()): DailyBountyState {
+  const pool = [...DAILY_BOUNTY_POOL];
+  let seed = hashStringSeed(`spellweaver-daily-${dateKey}`);
+  const picked: DailyBountyDef[] = [];
+  for (let i = 0; i < 3 && pool.length > 0; i++) {
+    seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff;
+    const idx = seed % pool.length;
+    picked.push(pool.splice(idx, 1)[0]);
+  }
+  return {
+    dateKey,
+    bounties: picked.map((b) => ({ bountyId: b.id, count: 0, claimed: false })),
+    allCompletedBonusClaimed: false,
+  };
+}
+
+export function ensureCurrentDailyBounties(prog: PlayerProgression): boolean {
+  const today = getTodayUtcKey();
+  if (
+    !prog.dailyBountyState ||
+    prog.dailyBountyState.dateKey !== today ||
+    !Array.isArray(prog.dailyBountyState.bounties) ||
+    prog.dailyBountyState.bounties.length === 0
+  ) {
+    prog.dailyBountyState = createDailyBountyState(today);
+    return true;
+  }
+  return false;
+}
+
+export function advanceDailyBounties(
+  prog: PlayerProgression,
+  type: DailyBountyObjectiveType,
+  targetId?: string
+): string[] {
+  ensureCurrentDailyBounties(prog);
+  const completedTitles: string[] = [];
+  for (const bp of prog.dailyBountyState.bounties) {
+    if (bp.claimed) continue;
+    const def = DAILY_BOUNTY_MAP[bp.bountyId];
+    if (!def) continue;
+    const match =
+      def.objectiveType === type &&
+      (type === 'defeat_any' ||
+        type === 'gather_herb' ||
+        type === 'collect_shard' ||
+        type === 'brew_potion' ||
+        def.targetId === targetId);
+    if (!match) continue;
+    if (bp.count < def.targetCount) {
+      bp.count = Math.min(def.targetCount, bp.count + 1);
+      if (bp.count >= def.targetCount) {
+        completedTitles.push(def.title);
+      }
+    }
+  }
+  return completedTitles;
+}
 
 export const SPELL_CARDS: SpellCardDef[] = [
   // ===================== EMBER SCHOOL (10 cards) =====================
@@ -1157,6 +1500,13 @@ export interface RealmShardSpawn {
   z: number;
 }
 
+export interface RealmHerbSpawn {
+  id: string;
+  herbId: HerbId;
+  x: number;
+  z: number;
+}
+
 export interface RealmConfig {
   id: RealmId;
   name: string;
@@ -1178,12 +1528,15 @@ export interface RealmConfig {
   npcs: RealmNpcDef[];
   enemies: RealmEnemySpawn[];
   shards: RealmShardSpawn[];
+  herbs: RealmHerbSpawn[];
   trees: Array<{ x: number; z: number; scale: number }>;
   towers: Array<{ x: number; z: number; scale: number; monolith?: boolean }>;
   stormSpires?: Array<{ x: number; z: number; scale: number }>;
   cragRocks?: Array<{ x: number; z: number; scale: number }>;
   hasFountain?: boolean;
   petPavilionPos?: { x: number; z: number };
+  alchemyStationPos?: { x: number; z: number };
+  bountyBoardPos?: { x: number; z: number };
   finalBossPos?: { x: number; z: number };
 }
 
@@ -1207,6 +1560,8 @@ export const REALM_CONFIGS: Record<RealmId, RealmConfig> = {
     spawnPos: { x: 0, z: 12 },
     hasFountain: true,
     petPavilionPos: { x: 10.5, z: 2.5 },
+    alchemyStationPos: { x: -10.5, z: 2.5 },
+    bountyBoardPos: { x: 0, z: 7.4 },
     portals: [
       {
         id: 'portal_to_wilds',
@@ -1277,6 +1632,12 @@ export const REALM_CONFIGS: Record<RealmId, RealmConfig> = {
     shards: [
       { id: 'shard_sc_1', x: -11, z: 14 },
       { id: 'shard_sc_2', x: 12, z: 13 },
+    ],
+    herbs: [
+      { id: 'herb_sc_1', herbId: 'sunleaf', x: -7.5, z: 14.5 },
+      { id: 'herb_sc_2', herbId: 'sunleaf', x: 7.8, z: 14.8 },
+      { id: 'herb_sc_3', herbId: 'moonblossom', x: -18.5, z: -2.0 },
+      { id: 'herb_sc_4', herbId: 'sunleaf', x: 16.5, z: -1.5 },
     ],
     trees: [
       { x: -22, z: 14, scale: 1.15 },
@@ -1360,6 +1721,12 @@ export const REALM_CONFIGS: Record<RealmId, RealmConfig> = {
       { id: 'shard_ww_1', x: -16, z: 10 },
       { id: 'shard_ww_2', x: 16, z: 8 },
       { id: 'shard_ww_3', x: 9, z: -14 },
+    ],
+    herbs: [
+      { id: 'herb_ww_1', herbId: 'moonblossom', x: -9.5, z: 11.5 },
+      { id: 'herb_ww_2', herbId: 'moonblossom', x: 10.5, z: 9.0 },
+      { id: 'herb_ww_3', herbId: 'sunleaf', x: -8.0, z: -9.0 },
+      { id: 'herb_ww_4', herbId: 'stormroot', x: 14.0, z: -9.5 },
     ],
     trees: [
       { x: -14, z: 16, scale: 1.3 },
@@ -1446,6 +1813,12 @@ export const REALM_CONFIGS: Record<RealmId, RealmConfig> = {
       { id: 'shard_tc_2', x: 17, z: 10 },
       { id: 'shard_tc_3', x: -12, z: -14 },
     ],
+    herbs: [
+      { id: 'herb_tc_1', herbId: 'stormroot', x: -9.5, z: 10.0 },
+      { id: 'herb_tc_2', herbId: 'stormroot', x: 9.8, z: 8.5 },
+      { id: 'herb_tc_3', herbId: 'embercap', x: -15.5, z: -9.0 },
+      { id: 'herb_tc_4', herbId: 'stormroot', x: 15.0, z: -8.0 },
+    ],
     trees: [],
     towers: [],
     stormSpires: [
@@ -1521,6 +1894,12 @@ export const REALM_CONFIGS: Record<RealmId, RealmConfig> = {
     shards: [
       { id: 'shard_os_1', x: -15, z: -8 },
       { id: 'shard_os_2', x: 15, z: -8 },
+    ],
+    herbs: [
+      { id: 'herb_os_1', herbId: 'embercap', x: -9.0, z: 11.0 },
+      { id: 'herb_os_2', herbId: 'embercap', x: 9.0, z: 11.0 },
+      { id: 'herb_os_3', herbId: 'embercap', x: -11.0, z: -13.0 },
+      { id: 'herb_os_4', herbId: 'moonblossom', x: 11.0, z: -13.0 },
     ],
     trees: [],
     towers: [
@@ -1606,6 +1985,22 @@ export function createInitialProgression(school: SchoolId): PlayerProgression {
     scalingBossesDefeated: 0,
     finalBossDefeated: false,
     visitedRealms: ['sunlit_courtyard'],
+    herbs: {
+      sunleaf: 3,
+      moonblossom: 2,
+      stormroot: 1,
+      embercap: 0,
+    },
+    potions: {
+      minor_health_elixir: 2,
+      greater_health_elixir: 0,
+      mana_surge_draught: 1,
+      tempest_focus_tonic: 0,
+      phoenix_draught: 0,
+    },
+    activeBuffs: [],
+    potionsBrewed: 0,
+    dailyBountyState: createDailyBountyState(),
   };
 }
 
@@ -1698,12 +2093,24 @@ export function computePlayerStats(prog: PlayerProgression): {
   critChancePct += Math.round(pStats.crit * 1.5);
   powerPipChance += pStats.pip * 1;
 
+  // Active alchemy mana buffs
+  if (Array.isArray(prog.activeBuffs)) {
+    for (const buff of prog.activeBuffs) {
+      if (buff.battlesRemaining > 0) {
+        spellPowerPct += buff.spellPowerPct || 0;
+        powerPipChance += buff.powerPipPct || 0;
+        critChancePct += buff.critPct || 0;
+        defensePct += buff.defensePct || 0;
+      }
+    }
+  }
+
   return {
     maxHp,
     spellPowerPct,
     powerPipChance: Math.min(95, powerPipChance),
-    defensePct: Math.min(50, defensePct),
-    critChancePct: Math.min(60, critChancePct),
+    defensePct: Math.min(60, defensePct),
+    critChancePct: Math.min(75, critChancePct),
   };
 }
 

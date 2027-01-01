@@ -1,0 +1,197 @@
+{
+  "entities": {
+    "CloudSave": {
+      "title": "CloudSave",
+      "description": "Private per-user cloud save snapshot containing wizard customization, progression, alchemy inventory, active buffs, and daily bounty state.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the owning player.",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "schemaVersion": {
+          "type": "integer",
+          "description": "Save schema version (currently 2)."
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Wizard display name.",
+          "minLength": 1,
+          "maxLength": 20
+        },
+        "realm": {
+          "type": "string",
+          "enum": ["sunlit_courtyard", "whispering_wilds", "tempest_crags", "obsidian_spire"],
+          "description": "Current realm identifier."
+        },
+        "saveData": {
+          "type": "object",
+          "description": "Structured save map containing customization, progression, and playerPos."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last-update timestamp."
+        }
+      },
+      "required": ["ownerId", "schemaVersion", "displayName", "realm", "saveData", "createdAt", "updatedAt"]
+    },
+    "PlayerPresence": {
+      "title": "PlayerPresence",
+      "description": "Publicly visible (to signed-in players) non-PII live multiplayer state for walking and battling in real time across the Shattered Realms.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID matching the document ID.",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Wizard display name (non-PII).",
+          "minLength": 1,
+          "maxLength": 20
+        },
+        "school": {
+          "type": "string",
+          "enum": ["ember", "frost", "tempest", "verdant", "astral"]
+        },
+        "robeColor": {
+          "type": "string",
+          "maxLength": 12,
+          "pattern": "^#[0-9a-fA-F]{3,8}$"
+        },
+        "hatStyle": {
+          "type": "string",
+          "enum": ["pointed", "hood", "crown"]
+        },
+        "weaponStyle": {
+          "type": "string",
+          "enum": ["staff", "tome", "twin"]
+        },
+        "skinColor": {
+          "type": "string",
+          "maxLength": 12,
+          "pattern": "^#[0-9a-fA-F]{3,8}$"
+        },
+        "hairColor": {
+          "type": "string",
+          "maxLength": 12,
+          "pattern": "^#[0-9a-fA-F]{3,8}$"
+        },
+        "level": {
+          "type": "integer",
+          "description": "Wizard level (1 to 100)."
+        },
+        "realm": {
+          "type": "string",
+          "enum": ["sunlit_courtyard", "whispering_wilds", "tempest_crags", "obsidian_spire"]
+        },
+        "x": { "type": "number" },
+        "y": { "type": "number" },
+        "z": { "type": "number" },
+        "yaw": { "type": "number" },
+        "moveSpeed": { "type": "number" },
+        "mountId": {
+          "type": "string",
+          "enum": ["", "flying_carpet", "astral_stag"]
+        },
+        "inBattle": { "type": "boolean" },
+        "battleEnemyName": {
+          "type": "string",
+          "maxLength": 48
+        },
+        "battleEnemyTemplateId": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "battleRound": { "type": "integer" },
+        "battlePlayerHp": { "type": "integer" },
+        "battlePlayerMaxHp": { "type": "integer" },
+        "battleEnemyHp": { "type": "integer" },
+        "battleEnemyMaxHp": { "type": "integer" },
+        "lastSpellName": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "lastSpellSchool": {
+          "type": "string",
+          "enum": ["", "ember", "frost", "tempest", "verdant", "astral"]
+        },
+        "lastSpellSeq": { "type": "integer" },
+        "petName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 24
+        },
+        "petLevel": { "type": "integer" },
+        "battlesWon": { "type": "integer" },
+        "equippedGear": {
+          "type": "object",
+          "description": "Equipped item IDs keyed by slot (hat, robe, boots, staff, tome)."
+        },
+        "deckCardIds": {
+          "type": "array",
+          "description": "Active spell card IDs in the wizard's battle deck (max 40)."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "uid",
+        "displayName",
+        "school",
+        "robeColor",
+        "hatStyle",
+        "weaponStyle",
+        "skinColor",
+        "hairColor",
+        "level",
+        "realm",
+        "x",
+        "y",
+        "z",
+        "yaw",
+        "moveSpeed",
+        "mountId",
+        "inBattle",
+        "battleEnemyName",
+        "battleEnemyTemplateId",
+        "battleRound",
+        "battlePlayerHp",
+        "battlePlayerMaxHp",
+        "battleEnemyHp",
+        "battleEnemyMaxHp",
+        "lastSpellName",
+        "lastSpellSchool",
+        "lastSpellSeq",
+        "petName",
+        "petLevel",
+        "battlesWon",
+        "equippedGear",
+        "deckCardIds",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/saves/{userId}": {
+      "schema": { "$ref": "#/entities/CloudSave" },
+      "description": "Private cloud save documents owned exclusively by the authenticated user."
+    },
+    "/presence/{userId}": {
+      "schema": { "$ref": "#/entities/PlayerPresence" },
+      "description": "Non-PII real-time multiplayer avatar positions, mounts, and active duel status synced across players in the same realm."
+    }
+  }
+}

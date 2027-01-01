@@ -5,14 +5,17 @@ import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import {
+  HerbId,
   MountId,
   RealmId,
+  RemotePlayerState,
   SpellCardDef,
   WizardCustomization,
 } from './types';
 import {
   ENEMY_TEMPLATES,
   GEAR_MAP,
+  HERB_MAP,
   MOUNT_MAP,
   REALM_CONFIGS,
   RealmNpcDef,
@@ -55,27 +58,93 @@ export interface WorldShardEntity {
   collected: boolean;
 }
 
+export interface WorldHerbEntity {
+  id: string;
+  herbId: HerbId;
+  root: THREE.Group;
+  collected: boolean;
+  respawnTimer: number;
+}
+
+export interface RemotePlayerLabelData {
+  uid: string;
+  x: number;
+  y: number;
+  name: string;
+  level: number;
+  schoolColor: string;
+  inBattle: boolean;
+  enemyName: string;
+  hp: number;
+  maxHp: number;
+  enemyHp: number;
+  enemyMaxHp: number;
+  lastSpellName: string;
+  lastSpellColor: string;
+  showSpell: boolean;
+}
+
+interface RemotePlayerVisual {
+  uid: string;
+  root: THREE.Group;
+  model: THREE.Group | null;
+  materials: Record<string, THREE.MeshStandardMaterial>;
+  parts: Record<string, THREE.Object3D>;
+  aura: ElementalAuraSystem;
+  mountRoot: THREE.Group;
+  mountModel: THREE.Object3D | null;
+  mountId: '' | MountId;
+  duelGroup: THREE.Group;
+  duelRing: THREE.Mesh;
+  duelEnemyModel: THREE.Object3D | null;
+  duelEnemyTemplateId: string;
+  targetPos: THREE.Vector3;
+  targetYaw: number;
+  state: RemotePlayerState;
+  lastSeenSpellSeq: number;
+  spellBannerTimer: number;
+  styleSig: string;
+}
+
 interface SparkParticle {
   mesh: THREE.Mesh;
-  mat: THREE.MeshBasicMaterial;
   vel: THREE.Vector3;
   life: number;
   maxLife: number;
+  baseScale: number;
+  gravity: number;
 }
 
-interface PooledProjectile {
+interface ShockwaveRing {
   mesh: THREE.Mesh;
   mat: THREE.MeshBasicMaterial;
-  inUse: boolean;
+  life: number;
+  maxLife: number;
+  maxScale: number;
+}
+
+interface CoreFlashSphere {
+  mesh: THREE.Mesh;
+  mat: THREE.MeshBasicMaterial;
+  life: number;
+  maxLife: number;
+  maxScale: number;
+}
+
+export interface SpellVfxMeta {
+  highTierAstral?: boolean;
+  stackedWards?: number;
+  stackedBlades?: number;
 }
 
 interface SpellProjectile {
-  slot: PooledProjectile;
+  mesh: THREE.Mesh;
   start: THREE.Vector3;
   end: THREE.Vector3;
   t: number;
   duration: number;
   color: number;
+  isAstralHigh?: boolean;
   onImpact: () => void;
 }
 
@@ -84,8 +153,6 @@ export class GameWorld {
   public scene: THREE.Scene;
   public camera: THREE.PerspectiveCamera;
   public composer: EffectComposer;
-  private bloomPass: UnrealBloomPass;
-  private isMobileViewport: boolean;
 
   private hemiLight: THREE.HemisphereLight;
   private sunLight: THREE.DirectionalLight;
@@ -122,20 +189,30 @@ export class GameWorld {
   private petWingL: THREE.Object3D | null = null;
   private petWingR: THREE.Object3D | null = null;
 
-  // Realm dynamic group & GPU resource trackers
+  // Realm dynamic group
   private realmGroup = new THREE.Group();
-  private realmDisposables: Array<THREE.BufferGeometry | THREE.Material> = [];
-  private scalingBossDisposables: Array<THREE.BufferGeometry | THREE.Material> = [];
   public portals: WorldPortalEntity[] = [];
   public npcs: WorldNpcEntity[] = [];
   public enemies: RoamingEnemyEntity[] = [];
   public shards: WorldShardEntity[] = [];
+  public herbs: WorldHerbEntity[] = [];
   public colliders: Array<{ x: number; z: number; r: number }> = [];
   private stormSpireOrbs: THREE.Object3D[] = [];
   private pavilionRing: THREE.Mesh | null = null;
   private pavilionPet: THREE.Object3D | null = null;
+  public alchemyStationPos: THREE.Vector3 | null = null;
+  private alchemyLiquidMesh: THREE.Mesh | null = null;
+  private alchemyRingMesh: THREE.Mesh | null = null;
+  private alchemyBubbleAccum = 0;
+  public bountyBoardPos: THREE.Vector3 | null = null;
+  private bountyRingMesh: THREE.Mesh | null = null;
+  private bountyDiamondMesh: THREE.Mesh | null = null;
   public finalBossAltarPos: THREE.Vector3 | null = null;
   private finalBossSealRing: THREE.Mesh | null = null;
+
+  // Remote multiplayer players
+  private remotePlayersGroup = new THREE.Group();
+  private remotePlayers = new Map<string, RemotePlayerVisual>();
 
   // Dynamic Scaling Rival Boss entity in the current realm
   public scalingBoss: {
@@ -159,17 +236,12 @@ export class GameWorld {
   private battleEnemyPos = new THREE.Vector3(0, 0, -4.5);
   private battlePlayerPos = new THREE.Vector3(0, 0, 4.5);
 
-  // VFX pools & shared geometries
+  // VFX pools
   private sparkPool: SparkParticle[] = [];
-  private projectilePool: PooledProjectile[] = [];
+  private shockwavePool: ShockwaveRing[] = [];
+  private flashPool: CoreFlashSphere[] = [];
   private activeProjectiles: SpellProjectile[] = [];
   private contactShadowMat: THREE.ShaderMaterial;
-  private sharedShadowGeo: THREE.PlaneGeometry;
-
-  // Reusable scratch vectors to eliminate per-frame GC allocations
-  private tmpVec1 = new THREE.Vector3();
-  private tmpVec2 = new THREE.Vector3();
-  private tmpVec3 = new THREE.Vector3();
 
   // Player physics & camera state
   public playerPos = new THREE.Vector3(0, 0, 12);
@@ -178,7 +250,10 @@ export class GameWorld {
   public isGrounded = true;
   public camYaw = 0;
   public camPitch = 0.34;
-  private camShake = 0;
+  private camShakeTime = 0;
+  private camShakeDuration = 0.25;
+  private camShakeIntensity = 0;
+  private battleWardFlareTimer = 0;
   private animTime = 0;
   private playerCastAnim = 0;
   private enemyHitFlash = 0;
@@ -188,9 +263,8 @@ export class GameWorld {
   public currentRealm: RealmId = 'sunlit_courtyard';
 
   constructor(canvas: HTMLCanvasElement) {
-    this.isMobileViewport = window.matchMedia?.('(pointer: coarse)').matches ?? false;
-    this.renderer = new THREE.WebGLRenderer({ canvas, antialias: false, powerPreference: 'default' });
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, this.isMobileViewport ? 1.25 : 1.5));
+    this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
     this.renderer.setSize(window.innerWidth, window.innerHeight);
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
@@ -210,8 +284,7 @@ export class GameWorld {
     this.sunLight = new THREE.DirectionalLight(0xfff0cc, 2.5);
     this.sunLight.position.set(18, 32, 16);
     this.sunLight.castShadow = true;
-    const shadowSize = this.isMobileViewport ? 512 : 1024;
-    this.sunLight.shadow.mapSize.set(shadowSize, shadowSize);
+    this.sunLight.shadow.mapSize.set(1024, 1024);
     this.sunLight.shadow.camera.near = 2;
     this.sunLight.shadow.camera.far = 95;
     this.sunLight.shadow.camera.left = -28;
@@ -263,9 +336,7 @@ export class GameWorld {
     skyDome.frustumCulled = false;
     this.scene.add(skyDome);
 
-    // Contact shadow shader material + single shared unit geometry
-    this.sharedShadowGeo = new THREE.PlaneGeometry(1, 1);
-    this.sharedShadowGeo.rotateX(-Math.PI / 2);
+    // Contact shadow shader material
     this.contactShadowMat = new THREE.ShaderMaterial({
       transparent: true,
       depthWrite: false,
@@ -306,6 +377,7 @@ export class GameWorld {
     this.scene.add(this.playerRoot);
     this.scene.add(this.petRoot);
     this.scene.add(this.realmGroup);
+    this.scene.add(this.remotePlayersGroup);
 
     // Battle Duel Circle group
     this.battleGroup.visible = false;
@@ -347,42 +419,63 @@ export class GameWorld {
 
     this.scene.add(this.battleGroup);
 
-    // Post-processing composer (selective bloom kept at half resolution)
+    // Post-processing composer (selective bloom for glowing portals, crystals & spell sparks)
     this.composer = new EffectComposer(this.renderer);
     this.composer.addPass(new RenderPass(this.scene, this.camera));
-    this.bloomPass = new UnrealBloomPass(
-      new THREE.Vector2(Math.max(1, Math.floor(window.innerWidth / 2)), Math.max(1, Math.floor(window.innerHeight / 2))),
+    const bloom = new UnrealBloomPass(
+      new THREE.Vector2(Math.floor(window.innerWidth / 2), Math.floor(window.innerHeight / 2)),
       0.28,
       0.42,
       0.9
     );
-    this.composer.addPass(this.bloomPass);
+    this.composer.addPass(bloom);
     this.composer.addPass(new OutputPass());
 
-    // Pre-allocate lightweight spark particle pool (unlit HDR MeshBasicMaterial triggers bloom cheaply)
+    // Pre-allocate spark particle pool
     const sparkGeo = new THREE.OctahedronGeometry(0.14, 0);
-    for (let i = 0; i < 90; i++) {
-      const mat = new THREE.MeshBasicMaterial({
-        color: 0xffaa44,
-        toneMapped: false,
+    for (let i = 0; i < 180; i++) {
+      const mat = new THREE.MeshStandardMaterial({
+        color: 0xffffff,
+        emissive: 0xffaa44,
+        emissiveIntensity: 2.1,
+        roughness: 0.2,
       });
       const mesh = new THREE.Mesh(sparkGeo, mat);
       mesh.visible = false;
       this.scene.add(mesh);
-      this.sparkPool.push({ mesh, mat, vel: new THREE.Vector3(), life: 0, maxLife: 1 });
+      this.sparkPool.push({ mesh, vel: new THREE.Vector3(), life: 0, maxLife: 1, baseScale: 1, gravity: 5.2 });
     }
 
-    // Pre-allocate spell projectile pool (zero runtime geometry/material allocation in battle)
-    const projGeo = new THREE.SphereGeometry(0.32, 12, 10);
-    for (let i = 0; i < 6; i++) {
+    // Pre-allocate expanding shockwave ring pool for high-tier astral & stacked ward bursts
+    const shockGeo = new THREE.TorusGeometry(1.0, 0.065, 8, 36);
+    for (let i = 0; i < 12; i++) {
       const mat = new THREE.MeshBasicMaterial({
-        color: 0xffaa44,
-        toneMapped: false,
+        color: 0xf4cc6c,
+        transparent: true,
+        opacity: 0,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
       });
-      const mesh = new THREE.Mesh(projGeo, mat);
+      const mesh = new THREE.Mesh(shockGeo, mat);
       mesh.visible = false;
       this.scene.add(mesh);
-      this.projectilePool.push({ mesh, mat, inUse: false });
+      this.shockwavePool.push({ mesh, mat, life: 0, maxLife: 0.5, maxScale: 3.5 });
+    }
+
+    // Pre-allocate luminous core flash sphere pool
+    const flashGeo = new THREE.SphereGeometry(0.95, 16, 12);
+    for (let i = 0; i < 4; i++) {
+      const mat = new THREE.MeshBasicMaterial({
+        color: 0xfff3c4,
+        transparent: true,
+        opacity: 0,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      });
+      const mesh = new THREE.Mesh(flashGeo, mat);
+      mesh.visible = false;
+      this.scene.add(mesh);
+      this.flashPool.push({ mesh, mat, life: 0, maxLife: 0.35, maxScale: 2.8 });
     }
   }
 
@@ -570,13 +663,6 @@ export class GameWorld {
     this.currentRealm = realmId;
     const cfg = REALM_CONFIGS[realmId];
 
-    // Dispose previously allocated realm geometries & cloned materials before clearing
-    this.clearScalingBoss();
-    for (const res of this.realmDisposables) {
-      res.dispose();
-    }
-    this.realmDisposables.length = 0;
-
     // Clear previous realm objects
     while (this.realmGroup.children.length > 0) {
       this.realmGroup.remove(this.realmGroup.children[0]);
@@ -585,12 +671,20 @@ export class GameWorld {
     this.npcs = [];
     this.enemies = [];
     this.shards = [];
+    this.herbs = [];
     this.colliders = [];
     this.stormSpireOrbs = [];
     this.pavilionRing = null;
     this.pavilionPet = null;
+    this.alchemyStationPos = null;
+    this.alchemyLiquidMesh = null;
+    this.alchemyRingMesh = null;
+    this.bountyBoardPos = null;
+    this.bountyRingMesh = null;
+    this.bountyDiamondMesh = null;
     this.finalBossAltarPos = null;
     this.finalBossSealRing = null;
+    this.clearScalingBoss();
 
     // Atmosphere & Lighting
     this.skyMat.uniforms.uZenith.value.set(cfg.skyZenith);
@@ -608,10 +702,8 @@ export class GameWorld {
     this.sunLight.intensity = cfg.sunIntensity;
 
     const gMat = this.groundMesh.material as THREE.MeshStandardMaterial;
-    const nextMap = this.groundTextures[realmId] || null;
-    const mapPresenceChanged = Boolean(gMat.map) !== Boolean(nextMap);
-    gMat.map = nextMap;
-    if (mapPresenceChanged) gMat.needsUpdate = true;
+    gMat.map = this.groundTextures[realmId] || null;
+    gMat.needsUpdate = true;
 
     // Central Arcane Fountain (Sunlit Courtyard)
     if (cfg.hasFountain && this.propTemplates.ArcaneFountain) {
@@ -635,7 +727,6 @@ export class GameWorld {
         side: THREE.DoubleSide,
         roughness: 0.25,
       });
-      this.realmDisposables.push(pavRingGeo, pavRingMat);
       this.pavilionRing = new THREE.Mesh(pavRingGeo, pavRingMat);
       this.pavilionRing.position.set(px, 0.05, pz);
       this.realmGroup.add(this.pavilionRing);
@@ -664,6 +755,144 @@ export class GameWorld {
       }
     }
 
+    // Alchemy Crafting Station Landmark (Sunlit Courtyard)
+    if (cfg.alchemyStationPos) {
+      const ax = cfg.alchemyStationPos.x;
+      const az = cfg.alchemyStationPos.z;
+      this.alchemyStationPos = new THREE.Vector3(ax, 0, az);
+
+      const station = new THREE.Group();
+      station.position.set(ax, 0, az);
+
+      const alchRingGeo = new THREE.RingGeometry(2.15, 2.55, 36);
+      alchRingGeo.rotateX(-Math.PI / 2);
+      const alchRingMat = new THREE.MeshStandardMaterial({
+        color: 0x4ade80,
+        emissive: 0x22c55e,
+        emissiveIntensity: 1.4,
+        side: THREE.DoubleSide,
+        roughness: 0.25,
+      });
+      this.alchemyRingMesh = new THREE.Mesh(alchRingGeo, alchRingMat);
+      this.alchemyRingMesh.position.y = 0.05;
+      station.add(this.alchemyRingMesh);
+
+      const plinthMat = new THREE.MeshStandardMaterial({ color: 0x5f5a72, roughness: 0.78 });
+      const plinth = new THREE.Mesh(new THREE.CylinderGeometry(1.15, 1.35, 0.36, 10), plinthMat);
+      plinth.position.y = 0.18;
+      plinth.castShadow = true;
+      plinth.receiveShadow = true;
+      station.add(plinth);
+
+      const ironMat = new THREE.MeshStandardMaterial({ color: 0x262432, metalness: 0.75, roughness: 0.35 });
+      const cauldron = new THREE.Mesh(new THREE.SphereGeometry(0.76, 16, 12), ironMat);
+      cauldron.scale.set(1.0, 0.85, 1.0);
+      cauldron.position.y = 0.88;
+      cauldron.castShadow = true;
+      station.add(cauldron);
+
+      const rim = new THREE.Mesh(new THREE.TorusGeometry(0.62, 0.09, 10, 20), ironMat);
+      rim.rotation.x = Math.PI / 2;
+      rim.position.y = 1.32;
+      station.add(rim);
+
+      const liqMat = new THREE.MeshStandardMaterial({
+        color: 0x4ade80,
+        emissive: 0x22c55e,
+        emissiveIntensity: 2.0,
+        roughness: 0.15,
+      });
+      this.alchemyLiquidMesh = new THREE.Mesh(new THREE.CircleGeometry(0.57, 18), liqMat);
+      this.alchemyLiquidMesh.rotation.x = -Math.PI / 2;
+      this.alchemyLiquidMesh.position.y = 1.33;
+      station.add(this.alchemyLiquidMesh);
+
+      // Decorative glowing potion flasks around the pedestal
+      const flaskColors = [0x38bdf8, 0xc084fc, 0xfb923c];
+      flaskColors.forEach((fc, idx) => {
+        const ang = (idx / 3) * Math.PI * 2 + 0.5;
+        const fMat = new THREE.MeshStandardMaterial({ color: fc, emissive: fc, emissiveIntensity: 1.5, roughness: 0.2 });
+        const flask = new THREE.Mesh(new THREE.SphereGeometry(0.18, 10, 8), fMat);
+        flask.position.set(Math.cos(ang) * 0.96, 0.54, Math.sin(ang) * 0.96);
+        station.add(flask);
+      });
+
+      this.realmGroup.add(station);
+      this.colliders.push({ x: ax, z: az, r: 1.35 });
+    }
+
+    // Daily Bounty Board Landmark (Sunlit Courtyard)
+    if (cfg.bountyBoardPos) {
+      const bx = cfg.bountyBoardPos.x;
+      const bz = cfg.bountyBoardPos.z;
+      this.bountyBoardPos = new THREE.Vector3(bx, 0, bz);
+
+      const board = new THREE.Group();
+      board.position.set(bx, 0, bz);
+
+      const bRingGeo = new THREE.RingGeometry(2.05, 2.42, 36);
+      bRingGeo.rotateX(-Math.PI / 2);
+      const bRingMat = new THREE.MeshStandardMaterial({
+        color: 0xf4cc6c,
+        emissive: 0xd99b38,
+        emissiveIntensity: 1.4,
+        side: THREE.DoubleSide,
+        roughness: 0.25,
+      });
+      this.bountyRingMesh = new THREE.Mesh(bRingGeo, bRingMat);
+      this.bountyRingMesh.position.y = 0.05;
+      board.add(this.bountyRingMesh);
+
+      const woodMat = new THREE.MeshStandardMaterial({ color: 0x5c3d24, roughness: 0.8 });
+      const goldMat = new THREE.MeshStandardMaterial({ color: 0xf4cc6c, metalness: 0.65, roughness: 0.3 });
+      const paperMat = new THREE.MeshStandardMaterial({
+        color: 0xfef3c7,
+        emissive: 0xfde68a,
+        emissiveIntensity: 0.45,
+        roughness: 0.85,
+      });
+
+      for (const sx of [-1.05, 1.05]) {
+        const post = new THREE.Mesh(new THREE.BoxGeometry(0.18, 2.55, 0.18), woodMat);
+        post.position.set(sx, 1.27, 0);
+        post.castShadow = true;
+        board.add(post);
+      }
+
+      const panel = new THREE.Mesh(new THREE.BoxGeometry(2.1, 1.32, 0.14), woodMat);
+      panel.position.set(0, 1.65, 0);
+      panel.castShadow = true;
+      board.add(panel);
+
+      const roof = new THREE.Mesh(new THREE.BoxGeometry(2.6, 0.16, 0.65), goldMat);
+      roof.position.set(0, 2.42, 0);
+      roof.castShadow = true;
+      board.add(roof);
+
+      // Pinned glowing bounty sheets on both sides
+      for (const fz of [-0.085, 0.085]) {
+        for (let i = -1; i <= 1; i++) {
+          const note = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.62, 0.02), paperMat);
+          note.position.set(i * 0.6, 1.65 + (i === 0 ? 0.05 : -0.05), fz);
+          note.rotation.z = i * 0.06;
+          board.add(note);
+        }
+      }
+
+      const diamondMat = new THREE.MeshStandardMaterial({
+        color: 0xf4cc6c,
+        emissive: 0xf4cc6c,
+        emissiveIntensity: 1.85,
+        roughness: 0.2,
+      });
+      this.bountyDiamondMesh = new THREE.Mesh(new THREE.OctahedronGeometry(0.24, 0), diamondMat);
+      this.bountyDiamondMesh.position.set(0, 3.05, 0);
+      board.add(this.bountyDiamondMesh);
+
+      this.realmGroup.add(board);
+      this.colliders.push({ x: bx, z: bz, r: 1.25 });
+    }
+
     // Final 4-Realm Cataclysmic Sovereign Boss Altar (Obsidian Spire)
     if (cfg.finalBossPos) {
       const bx = cfg.finalBossPos.x;
@@ -679,7 +908,6 @@ export class GameWorld {
         side: THREE.DoubleSide,
         roughness: 0.2,
       });
-      this.realmDisposables.push(sealGeo, sealMat);
       this.finalBossSealRing = new THREE.Mesh(sealGeo, sealMat);
       this.finalBossSealRing.position.set(bx, 0.06, bz);
       this.realmGroup.add(this.finalBossSealRing);
@@ -721,7 +949,6 @@ export class GameWorld {
       roughness: 0.78,
     });
     const pillarGeo = new THREE.CylinderGeometry(0.45, 0.6, 2.2, 6);
-    this.realmDisposables.push(borderMat, pillarGeo);
     for (let i = 0; i < 24; i++) {
       const ang = (i / 24) * Math.PI * 2;
       const px = Math.cos(ang) * 35;
@@ -803,7 +1030,6 @@ export class GameWorld {
             mat.transparent = true;
             mat.opacity = 0.78;
             c.material = mat;
-            this.realmDisposables.push(mat);
             vortexMesh = c;
           }
         });
@@ -817,8 +1043,6 @@ export class GameWorld {
     }
 
     // Quest NPCs (built from wizard template with distinct robe + floating quest marker)
-    const sharedMarkerGeo = new THREE.OctahedronGeometry(0.28, 0);
-    this.realmDisposables.push(sharedMarkerGeo);
     for (const npcDef of cfg.npcs) {
       const root = new THREE.Group();
       if (this.wizardTemplate) {
@@ -827,17 +1051,13 @@ export class GameWorld {
         npcModel.traverse((obj) => {
           if (obj instanceof THREE.Mesh) {
             obj.castShadow = true;
-            const orig = obj.material as THREE.MeshStandardMaterial;
-            if (orig && (orig.name === 'WizardRobeMat' || orig.name === 'StaffOrbMat')) {
-              const m = orig.clone();
-              if (m.name === 'WizardRobeMat') m.color.set(npcDef.robeColor);
-              if (m.name === 'StaffOrbMat') {
-                m.color.set(npcDef.isPetMaster ? '#38bdf8' : '#f4cc6c');
-                m.emissive.set(npcDef.isPetMaster ? '#38bdf8' : '#f4cc6c');
-              }
-              obj.material = m;
-              this.realmDisposables.push(m);
+            const m = (obj.material as THREE.MeshStandardMaterial).clone();
+            if (m.name === 'WizardRobeMat') m.color.set(npcDef.robeColor);
+            if (m.name === 'StaffOrbMat') {
+              m.color.set(npcDef.isPetMaster ? '#38bdf8' : '#f4cc6c');
+              m.emissive.set(npcDef.isPetMaster ? '#38bdf8' : '#f4cc6c');
             }
+            obj.material = m;
           }
           if (obj.name === 'HatHood' || obj.name === 'HatCrown') obj.visible = false;
           if (obj.name === 'WeaponTome') obj.visible = false;
@@ -854,8 +1074,7 @@ export class GameWorld {
         emissiveIntensity: 1.7,
         roughness: 0.2,
       });
-      this.realmDisposables.push(markerMat);
-      const markerMesh = new THREE.Mesh(sharedMarkerGeo, markerMat);
+      const markerMesh = new THREE.Mesh(new THREE.OctahedronGeometry(0.28, 0), markerMat);
       markerMesh.position.set(0, 2.9, 0);
       root.add(markerMesh);
 
@@ -867,9 +1086,6 @@ export class GameWorld {
     }
 
     // Roaming Enemies
-    const sharedAggroRingGeo = new THREE.RingGeometry(1.7, 1.95, 28);
-    sharedAggroRingGeo.rotateX(-Math.PI / 2);
-    this.realmDisposables.push(sharedAggroRingGeo);
     for (const eSpawn of cfg.enemies) {
       const tplData = ENEMY_TEMPLATES[eSpawn.templateId];
       const modelTpl = tplData ? this.enemyTemplates[tplData.modelName] : null;
@@ -884,6 +1100,8 @@ export class GameWorld {
       root.add(this.createContactShadow(tplData?.isBoss ? 2.0 : 1.4));
 
       // Visible aggro ring on ground
+      const ringGeo = new THREE.RingGeometry(1.7, 1.95, 28);
+      ringGeo.rotateX(-Math.PI / 2);
       const ringMat = new THREE.MeshStandardMaterial({
         color: tplData ? SCHOOL_INFO[tplData.school].hex : 0xff5555,
         emissive: tplData ? SCHOOL_INFO[tplData.school].hex : 0xff5555,
@@ -892,8 +1110,7 @@ export class GameWorld {
         opacity: 0.5,
         side: THREE.DoubleSide,
       });
-      this.realmDisposables.push(ringMat);
-      const aggroRing = new THREE.Mesh(sharedAggroRingGeo, ringMat);
+      const aggroRing = new THREE.Mesh(ringGeo, ringMat);
       aggroRing.position.y = 0.04;
       root.add(aggroRing);
 
@@ -928,6 +1145,15 @@ export class GameWorld {
       root.visible = !collected;
       this.realmGroup.add(root);
       this.shards.push({ id: sh.id, root, collected });
+    }
+
+    // Gatherable Alchemy Herbs
+    for (const hb of cfg.herbs) {
+      const herbDef = HERB_MAP[hb.herbId];
+      const root = this.createHerbMesh(hb.herbId, herbDef.hex);
+      root.position.set(hb.x, 0, hb.z);
+      this.realmGroup.add(root);
+      this.herbs.push({ id: hb.id, herbId: hb.herbId, root, collected: false, respawnTimer: 0 });
     }
 
     // Place player at realm spawn with clear sightline toward landmarks
@@ -991,12 +1217,9 @@ export class GameWorld {
     ring.position.y = 0.06;
     root.add(ring);
 
-    this.scalingBossDisposables.push(beaconGeo, beaconMat, ringGeo, ringMat);
-
     root.position.set(spot.x, 0, spot.z);
     this.realmGroup.add(root);
-    this.tmpVec1.set(spot.x, 1.5, spot.z);
-    this.spawnSparks(this.tmpVec1, 0xef4444, 32);
+    this.spawnSparks(new THREE.Vector3(spot.x, 1.5, spot.z), 0xef4444, 32);
 
     this.scalingBoss = {
       id: `scaling_boss_${Date.now()}`,
@@ -1015,12 +1238,6 @@ export class GameWorld {
     if (this.scalingBoss) {
       this.realmGroup.remove(this.scalingBoss.root);
       this.scalingBoss = null;
-    }
-    if (this.scalingBossDisposables.length > 0) {
-      for (const res of this.scalingBossDisposables) {
-        res.dispose();
-      }
-      this.scalingBossDisposables.length = 0;
     }
   }
 
@@ -1081,13 +1298,6 @@ export class GameWorld {
     this.battleGroup.visible = false;
     this.realmGroup.visible = true;
     this.battleWardMesh.visible = false;
-    // Return any in-flight spell projectiles to the pool
-    for (const pr of this.activeProjectiles) {
-      pr.slot.mesh.visible = false;
-      pr.slot.inUse = false;
-    }
-    this.activeProjectiles.length = 0;
-
     if (markEnemyId) {
       if (this.scalingBoss && this.scalingBoss.id === markEnemyId) {
         this.clearScalingBoss();
@@ -1113,25 +1323,50 @@ export class GameWorld {
     card: SpellCardDef,
     missed: boolean,
     onImpact: () => void,
-    enemyIndex = 0
+    enemyIndex = 0,
+    vfxMeta?: SpellVfxMeta
   ): void {
     const color = SCHOOL_INFO[card.school].hex;
+    const isHighAstral = Boolean(
+      !missed &&
+        (vfxMeta?.highTierAstral ||
+          (card.school === 'astral' &&
+            (card.pipCost >= 3 || card.unlockSource === 'scaling_boss' || card.unlockSource === 'final_boss')))
+    );
+    const stackedWards = vfxMeta?.stackedWards || 0;
+    const hasStackedWards = !missed && stackedWards >= 2;
+    const astralTier = card.pipCost >= 5 || card.unlockSource === 'final_boss' ? 1.4 : 1.0;
+
     const enemyPos = this.battleEnemyPositions[enemyIndex] || this.battleEnemyPos;
-    const fromBase = caster === 'player' ? this.battlePlayerPos : enemyPos;
-    const toBase = caster === 'player' ? enemyPos : this.battlePlayerPos;
-    const from = new THREE.Vector3(fromBase.x, fromBase.y + 1.4, fromBase.z);
-    const to = new THREE.Vector3(toBase.x, toBase.y + 1.4, toBase.z);
+    const from = (caster === 'player' ? this.battlePlayerPos : enemyPos)
+      .clone()
+      .add(new THREE.Vector3(0, 1.4, 0));
+    const to = (caster === 'player' ? enemyPos : this.battlePlayerPos)
+      .clone()
+      .add(new THREE.Vector3(0, 1.4, 0));
 
     if (caster === 'player') {
-      this.playerCastAnim = 0.55;
-      this.playerAura.triggerCastSurge(card.school, missed ? 0.35 : 1.1);
+      this.playerCastAnim = isHighAstral ? 0.72 : 0.55;
+      this.playerAura.triggerCastSurge(card.school, missed ? 0.35 : isHighAstral ? 1.65 : 1.1);
       if (!missed) {
-        this.spawnSparks(from, color, 14);
+        if (isHighAstral) {
+          this.spawnSparks(from, 0xf4cc6c, 22, 1.25, 2.2, 6.2);
+          this.spawnSparks(from, 0xc084fc, 14, 1.15, 2.0, 5.4);
+          this.spawnShockwaveRing(from, 0xf4cc6c, 2.8 * astralTier, 0.48, Math.PI * 0.5, 0);
+          this.triggerCameraShake(0.18 * astralTier, 0.24);
+        } else {
+          this.spawnSparks(from, color, 14);
+        }
       }
     }
 
     if (card.type === 'heal' || card.type === 'ward' || card.type === 'blade' || card.type === 'utility') {
-      this.spawnSparks(from, color, 26);
+      if (isHighAstral) {
+        this.spawnAstralBurst(from, astralTier);
+        this.triggerCameraShake(0.32 * astralTier, 0.42);
+      } else {
+        this.spawnSparks(from, color, 26);
+      }
       onImpact();
       return;
     }
@@ -1142,28 +1377,43 @@ export class GameWorld {
       return;
     }
 
-    // Grab a pooled projectile mesh (zero runtime geometry/material allocation)
-    const slot = this.projectilePool.find((s) => !s.inUse);
-    if (!slot) {
-      this.spawnSparks(to, color, 24);
-      onImpact();
-      return;
-    }
-    slot.inUse = true;
-    slot.mat.color.setHex(color).multiplyScalar(1.85);
-    slot.mesh.position.copy(from);
-    slot.mesh.visible = true;
+    // Launch glowing elemental spell projectile (larger luminous comet for high-tier astral spells)
+    const projGeo = new THREE.SphereGeometry(isHighAstral ? 0.48 : 0.32, 14, 12);
+    const projMat = new THREE.MeshStandardMaterial({
+      color: isHighAstral ? 0xfff3c4 : color,
+      emissive: isHighAstral ? 0xf4cc6c : color,
+      emissiveIntensity: isHighAstral ? 2.8 : 2.2,
+      roughness: 0.1,
+    });
+    const mesh = new THREE.Mesh(projGeo, projMat);
+    mesh.position.copy(from);
+    this.scene.add(mesh);
 
     this.activeProjectiles.push({
-      slot,
+      mesh,
       start: from,
       end: to,
       t: 0,
-      duration: 0.42,
-      color,
+      duration: isHighAstral ? 0.48 : 0.42,
+      color: isHighAstral ? 0xf4cc6c : color,
+      isAstralHigh: isHighAstral,
       onImpact: () => {
-        this.spawnSparks(to, color, 30);
-        this.camShake = 0.28;
+        if (isHighAstral) {
+          this.spawnAstralBurst(to, astralTier);
+          this.triggerCameraShake(0.46 * astralTier, 0.52);
+        } else {
+          this.spawnSparks(to, color, 30);
+          this.triggerCameraShake(0.2, 0.26);
+        }
+
+        if (hasStackedWards) {
+          this.spawnStackedWardBurst(to, stackedWards);
+          this.triggerCameraShake(Math.min(0.68, 0.32 + stackedWards * 0.1), 0.48);
+          if (caster === 'enemy') {
+            this.battleWardFlareTimer = 0.55;
+          }
+        }
+
         if (caster === 'player') {
           this.enemyHitFlash = 0.25;
           this.enemyHitIndex = enemyIndex;
@@ -1175,19 +1425,109 @@ export class GameWorld {
     });
   }
 
-  public spawnSparks(origin: THREE.Vector3, colorHex: number, count: number): void {
+  public triggerCameraShake(intensity: number, duration: number): void {
+    // Keep the stronger active shake so stacked wards + astral hits combine cleanly
+    if (intensity >= this.camShakeIntensity || this.camShakeTime <= 0.04) {
+      this.camShakeIntensity = Math.min(0.82, Math.max(this.camShakeIntensity * 0.65, intensity));
+      this.camShakeDuration = Math.max(this.camShakeDuration, duration);
+      this.camShakeTime = Math.max(this.camShakeTime, duration);
+    }
+  }
+
+  public spawnShockwaveRing(
+    origin: THREE.Vector3,
+    colorHex: number,
+    maxScale: number,
+    duration: number,
+    tiltX = Math.PI * 0.5,
+    tiltZ = 0
+  ): void {
+    for (const r of this.shockwavePool) {
+      if (r.life <= 0) {
+        r.life = duration;
+        r.maxLife = duration;
+        r.maxScale = maxScale;
+        r.mesh.visible = true;
+        r.mesh.position.copy(origin);
+        r.mesh.rotation.set(tiltX, 0, tiltZ);
+        r.mesh.scale.setScalar(0.25);
+        r.mat.color.setHex(colorHex);
+        r.mat.opacity = 0.92;
+        return;
+      }
+    }
+  }
+
+  public spawnCoreFlash(origin: THREE.Vector3, colorHex: number, maxScale: number, duration: number): void {
+    for (const f of this.flashPool) {
+      if (f.life <= 0) {
+        f.life = duration;
+        f.maxLife = duration;
+        f.maxScale = maxScale;
+        f.mesh.visible = true;
+        f.mesh.position.copy(origin);
+        f.mesh.scale.setScalar(0.35);
+        f.mat.color.setHex(colorHex);
+        f.mat.opacity = 0.72;
+        return;
+      }
+    }
+  }
+
+  private spawnAstralBurst(origin: THREE.Vector3, tier: number): void {
+    this.spawnCoreFlash(origin, 0xfff3c4, 2.75 * tier, 0.34);
+    this.spawnShockwaveRing(origin, 0xf4cc6c, 4.2 * tier, 0.56, Math.PI * 0.5, 0);
+    this.spawnShockwaveRing(origin, 0xc084fc, 3.6 * tier, 0.52, Math.PI * 0.32, 0.65);
+    this.spawnShockwaveRing(origin, 0xfff3c4, 3.2 * tier, 0.44, Math.PI * 0.68, -0.58);
+    this.spawnSparks(origin, 0xf4cc6c, Math.round(32 * tier), 1.45, 2.5, 7.6);
+    this.spawnSparks(origin, 0xc084fc, Math.round(24 * tier), 1.35, 1.8, 6.8);
+    this.spawnSparks(origin, 0xfff7d6, Math.round(16 * tier), 1.15, 0.8, 8.4);
+  }
+
+  private spawnStackedWardBurst(origin: THREE.Vector3, wardCount: number): void {
+    const layers = Math.min(4, Math.max(2, wardCount));
+    this.spawnCoreFlash(origin, 0x4cc9f0, 2.15 + layers * 0.3, 0.32);
+    for (let i = 0; i < layers; i++) {
+      const tiltX = i === 0 ? Math.PI * 0.5 : Math.PI * (0.28 + i * 0.16);
+      const tiltZ = i * 0.82;
+      this.spawnShockwaveRing(
+        origin,
+        i % 2 === 0 ? 0x4cc9f0 : 0xe0f7ff,
+        2.6 + i * 0.68,
+        0.46 + i * 0.08,
+        tiltX,
+        tiltZ
+      );
+    }
+    this.spawnSparks(origin, 0x4cc9f0, 20 + layers * 8, 1.35, 2.8, 6.4);
+    this.spawnSparks(origin, 0xe0f7ff, 12 + layers * 4, 1.1, 1.6, 7.2);
+    this.spawnSparks(origin, 0xf4cc6c, 8 + layers * 2, 1.0, 2.0, 5.5);
+  }
+
+  public spawnSparks(
+    origin: THREE.Vector3,
+    colorHex: number,
+    count: number,
+    scaleBase = 1.0,
+    gravity = 5.2,
+    speedMax = 6.6
+  ): void {
     let spawned = 0;
     for (const p of this.sparkPool) {
       if (p.life <= 0) {
-        p.life = 0.55 + Math.random() * 0.45;
+        p.life = 0.55 + Math.random() * 0.5;
         p.maxLife = p.life;
+        p.baseScale = scaleBase * (0.75 + Math.random() * 0.55);
+        p.gravity = gravity;
         p.mesh.visible = true;
         p.mesh.position.copy(origin);
-        const speed = 2.4 + Math.random() * 4.2;
+        const speed = 2.2 + Math.random() * (speedMax - 2.0);
         const theta = Math.random() * Math.PI * 2;
         const phi = Math.random() * Math.PI - Math.PI * 0.35;
         p.vel.set(Math.cos(theta) * Math.cos(phi) * speed, Math.abs(Math.sin(phi)) * speed + 1.2, Math.sin(theta) * Math.cos(phi) * speed);
-        p.mat.color.setHex(colorHex).multiplyScalar(1.65);
+        const mat = p.mesh.material as THREE.MeshStandardMaterial;
+        mat.color.setHex(colorHex);
+        mat.emissive.setHex(colorHex);
         spawned++;
         if (spawned >= count) break;
       }
@@ -1195,7 +1535,7 @@ export class GameWorld {
   }
 
   public projectToScreen(worldPos: THREE.Vector3): { x: number; y: number } {
-    const v = this.tmpVec3.copy(worldPos).project(this.camera);
+    const v = worldPos.clone().project(this.camera);
     return {
       x: (v.x * 0.5 + 0.5) * window.innerWidth,
       y: (-v.y * 0.5 + 0.5) * window.innerHeight,
@@ -1206,8 +1546,7 @@ export class GameWorld {
     const base = target === 'player'
       ? this.battlePlayerPos
       : this.battleEnemyPositions[enemyIndex] || this.battleEnemyPos;
-    this.tmpVec2.set(base.x, base.y + 2.2, base.z);
-    return this.projectToScreen(this.tmpVec2);
+    return this.projectToScreen(base.clone().add(new THREE.Vector3(0, 2.2, 0)));
   }
 
   public update(
@@ -1284,12 +1623,12 @@ export class GameWorld {
         this.mountTrailAccum += dt;
         if (this.mountTrailAccum >= 0.07) {
           this.mountTrailAccum = 0;
-          this.tmpVec1.set(
-            this.playerPos.x - Math.sin(this.playerYaw) * 0.9,
-            this.playerPos.y + (this.activeMountId === 'flying_carpet' ? 0.55 : 0.35),
-            this.playerPos.z - Math.cos(this.playerYaw) * 0.9
+          const backOffset = new THREE.Vector3(
+            -Math.sin(this.playerYaw) * 0.9,
+            this.activeMountId === 'flying_carpet' ? 0.55 : 0.35,
+            -Math.cos(this.playerYaw) * 0.9
           );
-          this.spawnSparks(this.tmpVec1, def.trailColor, 1);
+          this.spawnSparks(this.playerPos.clone().add(backOffset), def.trailColor, 1);
         }
       }
     }
@@ -1307,12 +1646,12 @@ export class GameWorld {
 
     if (mode === 'playing') {
       const petHeight = isMounted ? 2.15 : 1.25;
-      this.tmpVec1.set(
+      const targetPet = new THREE.Vector3(
         this.playerPos.x + Math.cos(this.playerYaw) * 1.45,
         this.playerPos.y + petHeight + Math.sin(this.animTime * 3.2) * 0.18,
         this.playerPos.z - Math.sin(this.playerYaw) * 1.45
       );
-      this.petRoot.position.lerp(this.tmpVec1, Math.min(1, dt * 6.5));
+      this.petRoot.position.lerp(targetPet, Math.min(1, dt * 6.5));
       this.petRoot.rotation.y = this.playerYaw;
     } else if (mode === 'title') {
       // Live wizard turntable showcase in Sunlit Courtyard
@@ -1340,6 +1679,44 @@ export class GameWorld {
           sh.root.rotation.y = this.animTime * 1.4;
           sh.root.position.y = Math.sin(this.animTime * 2.5 + sh.root.position.x) * 0.12;
         }
+      }
+      for (const hb of this.herbs) {
+        if (hb.collected) {
+          hb.respawnTimer -= dt;
+          if (hb.respawnTimer <= 0) {
+            hb.collected = false;
+            hb.root.visible = true;
+          }
+          continue;
+        }
+        hb.root.rotation.y = this.animTime * 0.9 + hb.root.position.x;
+        hb.root.position.y = Math.sin(this.animTime * 2.8 + hb.root.position.z) * 0.08;
+      }
+      if (this.alchemyRingMesh) {
+        this.alchemyRingMesh.rotation.z = this.animTime * 0.55;
+      }
+      if (this.alchemyLiquidMesh && this.alchemyStationPos && mode === 'playing') {
+        this.alchemyLiquidMesh.position.y = 1.33 + Math.sin(this.animTime * 4.2) * 0.025;
+        this.alchemyBubbleAccum += dt;
+        if (this.alchemyBubbleAccum >= 0.35) {
+          this.alchemyBubbleAccum = 0;
+          this.spawnSparks(
+            new THREE.Vector3(
+              this.alchemyStationPos.x + (Math.random() - 0.5) * 0.5,
+              1.4,
+              this.alchemyStationPos.z + (Math.random() - 0.5) * 0.5
+            ),
+            Math.random() > 0.4 ? 0x4ade80 : 0xf4cc6c,
+            1
+          );
+        }
+      }
+      if (this.bountyRingMesh) {
+        this.bountyRingMesh.rotation.z = -this.animTime * 0.45;
+      }
+      if (this.bountyDiamondMesh) {
+        this.bountyDiamondMesh.position.y = 3.05 + Math.sin(this.animTime * 3.1) * 0.12;
+        this.bountyDiamondMesh.rotation.y = this.animTime * 2.0;
       }
       if (this.pavilionRing) {
         this.pavilionRing.rotation.z = this.animTime * 0.45;
@@ -1414,14 +1791,19 @@ export class GameWorld {
       }
     }
 
+    // Real-time Multiplayer Remote Players visibility & interpolation
+    this.remotePlayersGroup.visible = mode === 'playing';
+    if (mode === 'playing') {
+      this.updateRemotePlayers(dt);
+    }
+
     // Update Third-Person Camera during exploration
     if (mode === 'playing') {
       const dist = 7.4;
       const camX = this.playerPos.x + Math.sin(this.camYaw) * Math.cos(this.camPitch) * dist;
       const camY = this.playerPos.y + 2.0 + Math.sin(this.camPitch) * dist;
       const camZ = this.playerPos.z + Math.cos(this.camYaw) * Math.cos(this.camPitch) * dist;
-      this.tmpVec1.set(camX, camY, camZ);
-      this.camera.position.lerp(this.tmpVec1, Math.min(1, dt * 10));
+      this.camera.position.lerp(new THREE.Vector3(camX, camY, camZ), Math.min(1, dt * 10));
       this.camera.lookAt(this.playerPos.x, this.playerPos.y + 1.45, this.playerPos.z);
 
       // Keep shadow frustum centered on player
@@ -1453,34 +1835,96 @@ export class GameWorld {
         this.playerRoot.position.z = this.battlePlayerPos.z;
       }
 
-      const sway = Math.sin(this.animTime * 0.45) * 0.7;
-      let sx = 0;
-      let sy = 0;
-      if (this.camShake > 0) {
-        this.camShake = Math.max(0, this.camShake - dt);
-        sx = (Math.random() - 0.5) * this.camShake * 1.1;
-        sy = (Math.random() - 0.5) * this.camShake * 0.9;
+      // Brief luminous ward shield flare when stacked wards absorb a hit
+      if (this.battleWardFlareTimer > 0) {
+        this.battleWardFlareTimer = Math.max(0, this.battleWardFlareTimer - dt);
+        const p = this.battleWardFlareTimer / 0.55;
+        const wardMat = this.battleWardMesh.material as THREE.MeshStandardMaterial;
+        this.battleWardMesh.scale.setScalar(1 + Math.sin(p * Math.PI) * 0.42);
+        wardMat.emissiveIntensity = 1.2 + p * 2.4;
+        wardMat.opacity = 0.28 + p * 0.42;
+      } else {
+        this.battleWardMesh.scale.setScalar(1);
+        const wardMat = this.battleWardMesh.material as THREE.MeshStandardMaterial;
+        wardMat.emissiveIntensity = 1.2;
+        wardMat.opacity = 0.28;
       }
+
+      const sway = Math.sin(this.animTime * 0.45) * 0.7;
       const multiOffset = this.battleEnemyModels.length > 1 ? 1.3 : 0;
-      this.tmpVec1.set(6.4 + sway + sx, 4.3 + multiOffset * 0.35 + sy, 7.8 + multiOffset);
-      this.camera.position.lerp(this.tmpVec1, Math.min(1, dt * 6));
-      this.camera.lookAt(0, 1.25, -0.8);
+      this.camera.position.lerp(
+        new THREE.Vector3(6.4 + sway, 4.3 + multiOffset * 0.35, 7.8 + multiOffset),
+        Math.min(1, dt * 6)
+      );
+
+      // Apply sharp decaying screen shake AFTER smooth lerp so high-tier astral & stacked ward impacts punch cleanly
+      let lookJitterX = 0;
+      let lookJitterY = 0;
+      if (this.camShakeTime > 0) {
+        this.camShakeTime = Math.max(0, this.camShakeTime - dt);
+        const decay = this.camShakeDuration > 0 ? this.camShakeTime / this.camShakeDuration : 0;
+        const mag = this.camShakeIntensity * decay * decay;
+        const sx = (Math.random() - 0.5) * 2 * mag;
+        const sy = (Math.random() - 0.5) * 2 * mag * 0.85;
+        const sz = (Math.random() - 0.5) * mag * 0.5;
+        this.camera.position.x += sx;
+        this.camera.position.y += sy;
+        this.camera.position.z += sz;
+        lookJitterX = sx * 0.45;
+        lookJitterY = sy * 0.45;
+        if (this.camShakeTime <= 0) {
+          this.camShakeIntensity = 0;
+        }
+      }
+      this.camera.lookAt(lookJitterX, 1.25 + lookJitterY, -0.8);
     }
 
-    // Update pooled projectiles
+    // Update projectiles
     for (let i = this.activeProjectiles.length - 1; i >= 0; i--) {
       const pr = this.activeProjectiles[i];
       pr.t += dt / pr.duration;
       if (pr.t >= 1) {
-        pr.slot.mesh.visible = false;
-        pr.slot.inUse = false;
+        this.scene.remove(pr.mesh);
+        pr.mesh.geometry.dispose();
+        (pr.mesh.material as THREE.Material).dispose();
         this.activeProjectiles.splice(i, 1);
         pr.onImpact();
       } else {
-        pr.slot.mesh.position.lerpVectors(pr.start, pr.end, pr.t);
-        pr.slot.mesh.position.y += Math.sin(pr.t * Math.PI) * 1.1;
-        if (Math.random() < 0.65) {
-          this.spawnSparks(pr.slot.mesh.position, pr.color, 1);
+        pr.mesh.position.lerpVectors(pr.start, pr.end, pr.t);
+        pr.mesh.position.y += Math.sin(pr.t * Math.PI) * (pr.isAstralHigh ? 1.85 : 1.1);
+        if (pr.isAstralHigh) {
+          this.spawnSparks(pr.mesh.position, Math.random() > 0.4 ? 0xf4cc6c : 0xc084fc, 2, 1.1, 1.2, 3.8);
+        } else if (Math.random() < 0.65) {
+          this.spawnSparks(pr.mesh.position, pr.color, 1);
+        }
+      }
+    }
+
+    // Update expanding shockwave rings
+    for (const r of this.shockwavePool) {
+      if (r.life > 0) {
+        r.life -= dt;
+        if (r.life <= 0) {
+          r.mesh.visible = false;
+        } else {
+          const t = 1 - r.life / r.maxLife;
+          const easeOut = 1 - (1 - t) * (1 - t);
+          r.mesh.scale.setScalar(0.25 + easeOut * r.maxScale);
+          r.mat.opacity = (1 - t) * 0.92;
+        }
+      }
+    }
+
+    // Update luminous core flash spheres
+    for (const f of this.flashPool) {
+      if (f.life > 0) {
+        f.life -= dt;
+        if (f.life <= 0) {
+          f.mesh.visible = false;
+        } else {
+          const t = 1 - f.life / f.maxLife;
+          f.mesh.scale.setScalar(0.35 + t * f.maxScale);
+          f.mat.opacity = (1 - t) * (1 - t) * 0.72;
         }
       }
     }
@@ -1493,8 +1937,8 @@ export class GameWorld {
           p.mesh.visible = false;
         } else {
           p.mesh.position.addScaledVector(p.vel, dt);
-          p.vel.y -= 5.2 * dt;
-          const s = Math.max(0.05, p.life / p.maxLife);
+          p.vel.y -= p.gravity * dt;
+          const s = Math.max(0.05, (p.life / p.maxLife) * p.baseScale);
           p.mesh.scale.setScalar(s);
           p.mesh.rotation.x += dt * 7;
           p.mesh.rotation.y += dt * 6;
@@ -1503,38 +1947,23 @@ export class GameWorld {
     }
   }
 
-  public isContextLost(): boolean {
-    return this.renderer.getContext().isContextLost();
-  }
-
-  public handleContextRestored(): void {
-    for (const tex of Object.values(this.groundTextures)) {
-      if (tex) this.renderer.initTexture(tex);
-    }
-    this.renderer.shadowMap.needsUpdate = true;
-    this.resize();
-  }
-
   public render(): void {
-    if (this.isContextLost()) return;
     this.composer.render();
   }
 
   public resize(): void {
     const w = window.innerWidth;
     const h = window.innerHeight;
-    if (w <= 0 || h <= 0) return;
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(w, h);
     this.composer.setSize(w, h);
-    // Keep bloom pass at half resolution to prevent full-DPR VRAM spikes on resize
-    this.bloomPass.setSize(Math.max(1, Math.floor(w / 2)), Math.max(1, Math.floor(h / 2)));
   }
 
   private createContactShadow(size: number): THREE.Mesh {
-    const mesh = new THREE.Mesh(this.sharedShadowGeo, this.contactShadowMat);
-    mesh.scale.setScalar(size);
+    const geo = new THREE.PlaneGeometry(size, size);
+    geo.rotateX(-Math.PI / 2);
+    const mesh = new THREE.Mesh(geo, this.contactShadowMat);
     mesh.position.y = 0.03;
     return mesh;
   }
@@ -1543,6 +1972,362 @@ export class GameWorld {
     const m = this.createContactShadow(size);
     m.position.set(x, 0.03, z);
     return m;
+  }
+
+  private createHerbMesh(herbId: HerbId, hex: number): THREE.Group {
+    const group = new THREE.Group();
+    const glowMat = new THREE.MeshStandardMaterial({
+      color: hex,
+      emissive: hex,
+      emissiveIntensity: 1.5,
+      roughness: 0.25,
+    });
+    const stemMat = new THREE.MeshStandardMaterial({
+      color: herbId === 'stormroot' ? 0x581c87 : 0x166534,
+      roughness: 0.75,
+    });
+
+    // Subtle ground ring so herbs are easy to spot across realms
+    const rGeo = new THREE.RingGeometry(0.45, 0.58, 18);
+    rGeo.rotateX(-Math.PI / 2);
+    const rMat = new THREE.MeshStandardMaterial({
+      color: hex,
+      emissive: hex,
+      emissiveIntensity: 1.1,
+      transparent: true,
+      opacity: 0.55,
+      side: THREE.DoubleSide,
+    });
+    const ring = new THREE.Mesh(rGeo, rMat);
+    ring.position.y = 0.04;
+    group.add(ring);
+
+    if (herbId === 'embercap') {
+      const stalk = new THREE.Mesh(new THREE.CylinderGeometry(0.12, 0.16, 0.52, 8), new THREE.MeshStandardMaterial({ color: 0xfde68a, roughness: 0.7 }));
+      stalk.position.y = 0.26;
+      group.add(stalk);
+      const cap = new THREE.Mesh(new THREE.SphereGeometry(0.36, 12, 8, 0, Math.PI * 2, 0, Math.PI * 0.6), glowMat);
+      cap.position.y = 0.45;
+      cap.castShadow = true;
+      group.add(cap);
+    } else if (herbId === 'stormroot') {
+      for (let i = 0; i < 3; i++) {
+        const ang = (i / 3) * Math.PI * 2;
+        const spire = new THREE.Mesh(new THREE.ConeGeometry(0.16, 0.85, 6), i === 0 ? glowMat : stemMat);
+        spire.position.set(Math.cos(ang) * 0.14, 0.4, Math.sin(ang) * 0.14);
+        spire.rotation.z = (i - 1) * 0.22;
+        spire.castShadow = true;
+        group.add(spire);
+      }
+      const spark = new THREE.Mesh(new THREE.OctahedronGeometry(0.18, 0), glowMat);
+      spark.position.y = 0.86;
+      group.add(spark);
+    } else {
+      for (let i = 0; i < 4; i++) {
+        const ang = (i / 4) * Math.PI * 2;
+        const leaf = new THREE.Mesh(new THREE.ConeGeometry(0.18, 0.62, 5), stemMat);
+        leaf.position.set(Math.cos(ang) * 0.18, 0.28, Math.sin(ang) * 0.18);
+        leaf.rotation.z = Math.cos(ang) * 0.5;
+        leaf.rotation.x = Math.sin(ang) * 0.5;
+        group.add(leaf);
+      }
+      const bloom = new THREE.Mesh(new THREE.OctahedronGeometry(0.24, 0), glowMat);
+      bloom.position.y = 0.62;
+      bloom.castShadow = true;
+      group.add(bloom);
+    }
+    return group;
+  }
+
+  public syncRemotePlayers(players: RemotePlayerState[]): void {
+    const activeIds = new Set<string>();
+    for (const st of players) {
+      activeIds.add(st.uid);
+      let vis = this.remotePlayers.get(st.uid);
+      if (!vis) {
+        vis = this.createRemotePlayerVisual(st);
+        this.remotePlayers.set(st.uid, vis);
+        this.remotePlayersGroup.add(vis.root);
+      }
+
+      const prevSeq = vis.lastSeenSpellSeq;
+      vis.state = st;
+      vis.targetPos.set(st.x, st.y, st.z);
+      vis.targetYaw = st.yaw;
+
+      const styleSig = `${st.school}|${st.robeColor}|${st.hatStyle}|${st.weaponStyle}|${st.skinColor}|${st.hairColor}`;
+      if (vis.styleSig !== styleSig) {
+        this.applyRemoteWizardStyle(vis, st);
+        vis.styleSig = styleSig;
+      }
+
+      if (vis.mountId !== st.mountId) {
+        this.applyRemoteMount(vis, st.mountId);
+      }
+
+      vis.duelGroup.visible = st.inBattle;
+      if (st.inBattle) {
+        const tplId = st.battleEnemyTemplateId || 'courtyard_golem';
+        if (vis.duelEnemyTemplateId !== tplId) {
+          this.setRemoteDuelEnemy(vis, tplId);
+        }
+      }
+
+      if (st.lastSpellSeq > prevSeq && prevSeq >= 0) {
+        vis.lastSeenSpellSeq = st.lastSpellSeq;
+        if (prevSeq > 0 || st.lastSpellName) {
+          vis.spellBannerTimer = 2.6;
+          const schoolHex = SCHOOL_INFO[st.lastSpellSchool || st.school]?.hex ?? 0xf4cc6c;
+          const from = vis.root.position.clone().add(new THREE.Vector3(0, 1.35, 0));
+          if (st.inBattle && vis.duelEnemyModel) {
+            const to = vis.root.position
+              .clone()
+              .add(new THREE.Vector3(Math.sin(vis.root.rotation.y) * 3.1, 1.35, Math.cos(vis.root.rotation.y) * 3.1));
+            const projGeo = new THREE.SphereGeometry(0.24, 10, 8);
+            const projMat = new THREE.MeshStandardMaterial({
+              color: schoolHex,
+              emissive: schoolHex,
+              emissiveIntensity: 2.0,
+              roughness: 0.15,
+            });
+            const proj = new THREE.Mesh(projGeo, projMat);
+            proj.position.copy(from);
+            this.scene.add(proj);
+            this.activeProjectiles.push({
+              mesh: proj,
+              start: from,
+              end: to,
+              t: 0,
+              duration: 0.4,
+              color: schoolHex,
+              onImpact: () => this.spawnSparks(to, schoolHex, 18),
+            });
+          } else {
+            this.spawnSparks(from, schoolHex, 16);
+          }
+        }
+      }
+    }
+
+    for (const [uid, vis] of this.remotePlayers.entries()) {
+      if (!activeIds.has(uid)) {
+        this.remotePlayersGroup.remove(vis.root);
+        this.remotePlayers.delete(uid);
+      }
+    }
+  }
+
+  private createRemotePlayerVisual(st: RemotePlayerState): RemotePlayerVisual {
+    const root = new THREE.Group();
+    root.position.set(st.x, st.y, st.z);
+    root.rotation.y = st.yaw;
+    root.add(this.createContactShadow(1.25));
+
+    const aura = new ElementalAuraSystem(st.school);
+    root.add(aura.root);
+
+    const mountRoot = new THREE.Group();
+    root.add(mountRoot);
+
+    const materials: Record<string, THREE.MeshStandardMaterial> = {};
+    const parts: Record<string, THREE.Object3D> = {};
+    let model: THREE.Group | null = null;
+    if (this.wizardTemplate) {
+      model = this.wizardTemplate.clone(true);
+      model.rotation.y = Math.PI;
+      model.traverse((obj) => {
+        if (obj instanceof THREE.Mesh) {
+          obj.castShadow = true;
+          const orig = obj.material as THREE.MeshStandardMaterial;
+          if (orig && orig.name) {
+            if (!materials[orig.name]) materials[orig.name] = orig.clone();
+            obj.material = materials[orig.name];
+          }
+        }
+        if (obj.name) parts[obj.name] = obj;
+      });
+      root.add(model);
+    }
+
+    // Remote Duel Circle visualization
+    const duelGroup = new THREE.Group();
+    const rGeo = new THREE.RingGeometry(2.6, 3.05, 36);
+    rGeo.rotateX(-Math.PI / 2);
+    const rMat = new THREE.MeshStandardMaterial({
+      color: 0xf4cc6c,
+      emissive: 0xf4cc6c,
+      emissiveIntensity: 1.5,
+      side: THREE.DoubleSide,
+      roughness: 0.25,
+    });
+    const duelRing = new THREE.Mesh(rGeo, rMat);
+    duelRing.position.set(0, 0.06, 1.55);
+    duelGroup.add(duelRing);
+    duelGroup.visible = st.inBattle;
+    root.add(duelGroup);
+
+    const vis: RemotePlayerVisual = {
+      uid: st.uid,
+      root,
+      model,
+      materials,
+      parts,
+      aura,
+      mountRoot,
+      mountModel: null,
+      mountId: '',
+      duelGroup,
+      duelRing,
+      duelEnemyModel: null,
+      duelEnemyTemplateId: '',
+      targetPos: new THREE.Vector3(st.x, st.y, st.z),
+      targetYaw: st.yaw,
+      state: st,
+      lastSeenSpellSeq: st.lastSpellSeq,
+      spellBannerTimer: 0,
+      styleSig: '',
+    };
+
+    this.applyRemoteWizardStyle(vis, st);
+    vis.styleSig = `${st.school}|${st.robeColor}|${st.hatStyle}|${st.weaponStyle}|${st.skinColor}|${st.hairColor}`;
+    if (st.mountId) this.applyRemoteMount(vis, st.mountId);
+    if (st.inBattle) this.setRemoteDuelEnemy(vis, st.battleEnemyTemplateId || 'courtyard_golem');
+    return vis;
+  }
+
+  private applyRemoteWizardStyle(vis: RemotePlayerVisual, st: RemotePlayerState): void {
+    const school = SCHOOL_INFO[st.school] || SCHOOL_INFO.ember;
+    vis.aura.setSchool(st.school, false);
+    if (vis.materials.WizardRobeMat) vis.materials.WizardRobeMat.color.set(st.robeColor || '#2b47a8');
+    if (vis.materials.WizardHoodInnerMat) {
+      vis.materials.WizardHoodInnerMat.color.set(st.robeColor || '#2b47a8').multiplyScalar(0.16);
+    }
+    if (vis.materials.WizardSkinMat) vis.materials.WizardSkinMat.color.set(st.skinColor || '#f2c9a6');
+    if (vis.materials.WizardHairMat) vis.materials.WizardHairMat.color.set(st.hairColor || '#3b2416');
+    if (vis.materials.StaffOrbMat) {
+      vis.materials.StaffOrbMat.color.set(school.color);
+      vis.materials.StaffOrbMat.emissive.set(school.color);
+      vis.materials.StaffOrbMat.emissiveIntensity = 1.8;
+    }
+    if (vis.parts.HatPointed) vis.parts.HatPointed.visible = st.hatStyle === 'pointed';
+    if (vis.parts.HatHood) vis.parts.HatHood.visible = st.hatStyle === 'hood';
+    if (vis.parts.HatCrown) vis.parts.HatCrown.visible = st.hatStyle === 'crown';
+    if (vis.parts.WeaponStaff) vis.parts.WeaponStaff.visible = st.weaponStyle === 'staff' || st.weaponStyle === 'twin';
+    if (vis.parts.WeaponTome) vis.parts.WeaponTome.visible = st.weaponStyle === 'tome' || st.weaponStyle === 'twin';
+  }
+
+  private applyRemoteMount(vis: RemotePlayerVisual, mountId: '' | MountId): void {
+    vis.mountId = mountId;
+    while (vis.mountRoot.children.length > 0) {
+      vis.mountRoot.remove(vis.mountRoot.children[0]);
+    }
+    vis.mountModel = null;
+    if (mountId && MOUNT_MAP[mountId]) {
+      const def = MOUNT_MAP[mountId];
+      const tpl = this.mountTemplates[def.modelName];
+      if (tpl) {
+        const clone = tpl.clone(true);
+        clone.rotation.y = Math.PI;
+        this.enableShadows(clone);
+        vis.mountModel = clone;
+        vis.mountRoot.add(clone);
+      }
+      vis.mountRoot.position.y = mountId === 'flying_carpet' ? 0.52 : 0;
+      if (vis.model) vis.model.position.y = def.riderHeight;
+    } else {
+      if (vis.model) vis.model.position.y = 0;
+    }
+  }
+
+  private setRemoteDuelEnemy(vis: RemotePlayerVisual, templateId: string): void {
+    if (vis.duelEnemyModel) {
+      vis.duelGroup.remove(vis.duelEnemyModel);
+      vis.duelEnemyModel = null;
+    }
+    vis.duelEnemyTemplateId = templateId;
+    const tpl = ENEMY_TEMPLATES[templateId] || ENEMY_TEMPLATES.courtyard_golem;
+    const raw = this.enemyTemplates[tpl.modelName];
+    if (raw) {
+      const clone = raw.clone(true);
+      clone.scale.setScalar(tpl.isFinalBoss ? 1.15 : tpl.isBoss ? 1.05 : 0.9);
+      clone.position.set(0, 0, 3.15);
+      clone.lookAt(0, 0, 0);
+      this.enableShadows(clone);
+      vis.duelGroup.add(clone);
+      vis.duelEnemyModel = clone;
+    }
+  }
+
+  private updateRemotePlayers(dt: number): void {
+    const lerpF = Math.min(1, dt * 8);
+    for (const vis of this.remotePlayers.values()) {
+      vis.root.position.lerp(vis.targetPos, lerpF);
+      // Shortest angle interpolation
+      let dyaw = vis.targetYaw - vis.root.rotation.y;
+      while (dyaw > Math.PI) dyaw -= Math.PI * 2;
+      while (dyaw < -Math.PI) dyaw += Math.PI * 2;
+      vis.root.rotation.y += dyaw * lerpF;
+
+      const moving = !vis.state.inBattle && vis.state.moveSpeed > 0.3;
+      const stride = moving ? Math.sin(this.animTime * 10) * 0.5 : 0;
+      if (vis.parts.LeftLegPivot) vis.parts.LeftLegPivot.rotation.x = vis.mountId ? -0.18 : stride;
+      if (vis.parts.RightLegPivot) vis.parts.RightLegPivot.rotation.x = vis.mountId ? -0.18 : -stride;
+      if (vis.parts.LeftArmPivot) vis.parts.LeftArmPivot.rotation.x = -stride * 0.55;
+      if (vis.parts.RightArmPivot) vis.parts.RightArmPivot.rotation.x = stride * 0.55 - 0.1;
+
+      if (vis.mountId === 'flying_carpet' && vis.mountModel) {
+        const hover = 0.52 + Math.sin(this.animTime * 3.2) * 0.12;
+        vis.mountRoot.position.y = hover;
+        if (vis.model) vis.model.position.y = hover + 0.16;
+      }
+
+      if (vis.duelGroup.visible) {
+        vis.duelRing.rotation.z = this.animTime * 0.5;
+        if (vis.duelEnemyModel) {
+          vis.duelEnemyModel.position.y = Math.sin(this.animTime * 2.5) * 0.08;
+        }
+      }
+
+      if (vis.spellBannerTimer > 0) {
+        vis.spellBannerTimer = Math.max(0, vis.spellBannerTimer - dt);
+      }
+
+      vis.aura.update(dt, vis.state.inBattle ? 'battle' : 'playing', vis.model?.position.y || 0, vis.state.moveSpeed);
+    }
+  }
+
+  public getRemotePlayerLabels(): RemotePlayerLabelData[] {
+    if (!this.remotePlayersGroup.visible) return [];
+    const out: RemotePlayerLabelData[] = [];
+    for (const vis of this.remotePlayers.values()) {
+      const worldPt = vis.root.position.clone().add(new THREE.Vector3(0, vis.mountId ? 3.25 : 2.65, 0));
+      const v = worldPt.project(this.camera);
+      if (v.z < -1 || v.z > 1) continue;
+      const x = (v.x * 0.5 + 0.5) * window.innerWidth;
+      const y = (-v.y * 0.5 + 0.5) * window.innerHeight;
+      if (x < -80 || x > window.innerWidth + 80 || y < -80 || y > window.innerHeight + 80) continue;
+
+      const sInfo = SCHOOL_INFO[vis.state.school] || SCHOOL_INFO.ember;
+      const spellSchool = vis.state.lastSpellSchool ? SCHOOL_INFO[vis.state.lastSpellSchool] : sInfo;
+      out.push({
+        uid: vis.uid,
+        x,
+        y,
+        name: vis.state.displayName,
+        level: vis.state.level,
+        schoolColor: sInfo.color,
+        inBattle: vis.state.inBattle,
+        enemyName: vis.state.battleEnemyName,
+        hp: vis.state.battlePlayerHp,
+        maxHp: Math.max(1, vis.state.battlePlayerMaxHp),
+        enemyHp: vis.state.battleEnemyHp,
+        enemyMaxHp: Math.max(1, vis.state.battleEnemyMaxHp),
+        lastSpellName: vis.state.lastSpellName,
+        lastSpellColor: spellSchool?.color || '#f4cc6c',
+        showSpell: vis.spellBannerTimer > 0 && Boolean(vis.state.lastSpellName),
+      });
+    }
+    return out;
   }
 
   private enableShadows(root: THREE.Object3D): void {

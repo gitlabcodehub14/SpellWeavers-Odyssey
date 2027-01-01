@@ -10,6 +10,137 @@ export type PetSnackId = 'star_berry' | 'ember_biscuit' | 'aether_tart';
 export type MinigameId = 'rune_catch' | 'astral_dance' | 'target_dash';
 export type MinigameRank = 'Bronze' | 'Silver' | 'Gold';
 export type CardUnlockSource = 'level' | 'quest' | 'scaling_boss' | 'final_boss';
+export type HerbId = 'sunleaf' | 'moonblossom' | 'stormroot' | 'embercap';
+export type PotionId =
+  | 'minor_health_elixir'
+  | 'greater_health_elixir'
+  | 'mana_surge_draught'
+  | 'tempest_focus_tonic'
+  | 'phoenix_draught';
+export type DailyBountyObjectiveType =
+  | 'defeat_any'
+  | 'defeat_enemy'
+  | 'gather_herb'
+  | 'collect_shard'
+  | 'brew_potion'
+  | 'defeat_scaling_boss';
+
+export interface ModifierToken {
+  cardId: string;
+  name: string;
+  description: string;
+  percent: number;
+  pipCost: number;
+  source: 'spell' | 'emergency' | 'potion';
+  signature: string;
+}
+
+export interface HerbDef {
+  id: HerbId;
+  name: string;
+  color: string;
+  hex: number;
+  realmHint: string;
+  description: string;
+}
+
+export interface PotionRecipeDef {
+  id: PotionId;
+  name: string;
+  category: 'health' | 'mana_buff' | 'elixir';
+  rarity: 'Common' | 'Arcane' | 'Mythic';
+  color: string;
+  description: string;
+  ingredients: Partial<Record<HerbId, number>>;
+  goldCost: number;
+  healAmount?: number;
+  fullHeal?: boolean;
+  battleWardPct?: number;
+  battleWardName?: string;
+  battleGrantPips?: number;
+  battleDrawCards?: number;
+  buff?: {
+    label: string;
+    spellPowerPct: number;
+    powerPipPct: number;
+    critPct: number;
+    defensePct: number;
+    battles: number;
+  };
+}
+
+export interface ActiveBuffState {
+  id: string;
+  label: string;
+  spellPowerPct: number;
+  powerPipPct: number;
+  critPct: number;
+  defensePct: number;
+  battlesRemaining: number;
+}
+
+export interface DailyBountyDef {
+  id: string;
+  title: string;
+  description: string;
+  objectiveType: DailyBountyObjectiveType;
+  targetId: string;
+  targetCount: number;
+  realmHint: RealmId | 'any';
+  rewardXp: number;
+  rewardGold: number;
+  rewardEssence: number;
+  rewardHerbId?: HerbId;
+  rewardHerbCount?: number;
+}
+
+export interface DailyBountyProgress {
+  bountyId: string;
+  count: number;
+  claimed: boolean;
+}
+
+export interface DailyBountyState {
+  dateKey: string;
+  bounties: DailyBountyProgress[];
+  allCompletedBonusClaimed: boolean;
+}
+
+export interface RemotePlayerState {
+  uid: string;
+  displayName: string;
+  school: SchoolId;
+  robeColor: string;
+  hatStyle: HatStyle;
+  weaponStyle: WeaponStyle;
+  skinColor: string;
+  hairColor: string;
+  level: number;
+  realm: RealmId;
+  x: number;
+  y: number;
+  z: number;
+  yaw: number;
+  moveSpeed: number;
+  mountId: '' | MountId;
+  inBattle: boolean;
+  battleEnemyName: string;
+  battleEnemyTemplateId: string;
+  battleRound: number;
+  battlePlayerHp: number;
+  battlePlayerMaxHp: number;
+  battleEnemyHp: number;
+  battleEnemyMaxHp: number;
+  lastSpellName: string;
+  lastSpellSchool: '' | SchoolId;
+  lastSpellSeq: number;
+  petName: string;
+  petLevel: number;
+  battlesWon: number;
+  equippedGear: Record<GearSlot, string>;
+  deckCardIds: string[];
+  updatedAtMs: number;
+}
 
 export interface WizardCustomization {
   name: string;
@@ -167,10 +298,21 @@ export interface PlayerProgression {
   scalingBossesDefeated: number;
   finalBossDefeated: boolean;
   visitedRealms: RealmId[];
+  herbs: Record<HerbId, number>;
+  potions: Record<PotionId, number>;
+  activeBuffs: ActiveBuffState[];
+  potionsBrewed: number;
+  dailyBountyState: DailyBountyState;
 }
 
 export interface PipToken {
   power: boolean;
+}
+
+export interface BattleLogEntry {
+  round: number;
+  text: string;
+  kind: 'player' | 'enemy' | 'cheat' | 'phase' | 'system';
 }
 
 export interface BattleCombatant {
@@ -181,15 +323,18 @@ export interface BattleCombatant {
   hp: number;
   maxHp: number;
   pips: PipToken[];
-  blades: number[]; // percent boosts e.g. [35]
-  wards: number[]; // percent reductions e.g. [50]
-  traps: number[]; // percent incoming boost e.g. [35]
+  blades: ModifierToken[];
+  wards: ModifierToken[];
+  traps: ModifierToken[];
   spellPowerPct: number;
   powerPipChance: number;
   defensePct: number;
   critChancePct: number;
   isMinion?: boolean;
   deckIds?: string[];
+  bossPhase?: 1 | 2 | 3;
+  bossMaxPhase?: 1 | 2 | 3;
+  activeCheats?: string[];
 }
 
 export interface BattleState {
@@ -205,10 +350,12 @@ export interface BattleState {
   emergencyWardUsed: boolean;
   scalingTier?: number;
   isMultiEnemy?: boolean;
+  triggeredPhases?: number[];
   drawPile: string[];
   hand: string[];
   discardPile: string[];
   log: string;
+  logHistory: BattleLogEntry[];
 }
 
 export interface SaveData {
